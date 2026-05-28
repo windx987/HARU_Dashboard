@@ -1,0 +1,409 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>LDA + KNN Posture Classifier</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;min-height:100vh;padding:24px 16px}
+.page{max-width:1180px;margin:0 auto}
+h1{font-size:2rem;color:#f8fafc;margin-bottom:6px}
+.subtitle{color:#94a3b8;margin-bottom:24px;font-size:.95rem}
+.card{background:#1e293b;border:1px solid #334155;border-radius:14px;padding:22px;margin-bottom:16px}
+.card-title{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:#64748b;margin-bottom:16px}
+.stats-row{display:flex;gap:18px;flex-wrap:wrap}
+.stat-box{text-align:center;background:#0f172a;border:1px solid #334155;border-radius:12px;padding:14px 16px;min-width:140px}
+.stat-num{font-size:2rem;font-weight:800;line-height:1}
+.stat-label{font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:#64748b;margin-top:5px}
+.green{color:#4ade80}.red{color:#f87171}.blue{color:#60a5fa}.amber{color:#facc15}
+.tag{display:inline-block;background:#0f172a;border:1px solid #334155;border-radius:999px;padding:3px 10px;font-size:.74rem;color:#94a3b8;margin:2px 6px 0 0}
+.dropzone{border:2px dashed #334155;border-radius:10px;padding:34px;text-align:center;cursor:pointer;transition:all .2s}
+.dropzone:hover,.dropzone.drag{border-color:#60a5fa;background:rgba(96,165,250,.05)}
+.dz-main{font-size:.95rem;color:#f8fafc;margin-bottom:4px}
+.dz-sub{font-size:.8rem;color:#64748b;line-height:1.5}
+.or{position:relative;text-align:center;color:#475569;font-size:.8rem;margin:18px 0}
+.or::before,.or::after{content:'';position:absolute;top:50%;width:44%;height:1px;background:#334155}
+.or::before{left:0}.or::after{right:0}
+.inp-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.inp-group label{display:block;font-size:.78rem;color:#94a3b8;margin-bottom:4px}
+.inp-group input{width:100%;background:#0f172a;border:1px solid #334155;border-radius:7px;padding:8px 12px;color:#f8fafc;font-size:.9rem}
+.inp-group input:focus{outline:none;border-color:#60a5fa}
+.k-row{display:flex;align-items:center;gap:12px;margin-top:14px}
+.k-row label{color:#94a3b8;font-size:.85rem}
+.k-row select{background:#0f172a;border:1px solid #334155;border-radius:6px;padding:5px 10px;color:#f8fafc;font-size:.85rem}
+.btn{width:100%;margin-top:14px;background:#2563eb;color:#fff;border:none;border-radius:9px;padding:12px;font-size:.95rem;font-weight:600;cursor:pointer}
+.btn:hover{background:#1d4ed8}
+.btn-sm{width:auto;margin:0;padding:8px 14px;font-size:.84rem}
+.result-banner{border-radius:12px;padding:22px;text-align:center;margin-bottom:14px}
+.result-banner.good{background:rgba(74,222,128,.12);border:2px solid #4ade80}
+.result-banner.bad{background:rgba(248,113,113,.12);border:2px solid #f87171}
+.result-label{font-size:2rem;font-weight:800;margin-bottom:4px}
+.result-label.good{color:#4ade80}.result-label.bad{color:#f87171}
+.result-sub{color:#94a3b8;font-size:.85rem}
+.vote-row{display:flex;gap:10px;align-items:center;margin-bottom:7px}
+.vote-name{width:90px;font-size:.82rem}
+.vote-track{flex:1;height:8px;background:#334155;border-radius:4px;overflow:hidden}
+.vote-fill{height:8px;border-radius:4px}
+.vote-pct{width:40px;font-size:.75rem;color:#64748b;text-align:right}
+table{width:100%;border-collapse:collapse;font-size:.86rem}
+th{text-align:left;padding:8px 12px;color:#64748b;font-size:.72rem;text-transform:uppercase;letter-spacing:.04em;border-bottom:1px solid #334155}
+td{padding:8px 12px;border-bottom:1px solid #1e293b;vertical-align:top}
+tr:last-child td{border-bottom:none}
+.badge{display:inline-block;padding:2px 9px;border-radius:4px;font-size:.74rem;font-weight:700}
+.badge.good{background:rgba(74,222,128,.18);color:#4ade80}
+.badge.bad{background:rgba(248,113,113,.18);color:#f87171}
+.badge.export{background:rgba(96,165,250,.18);color:#93c5fd}
+.badge.nano{background:rgba(250,204,21,.18);color:#fde68a}
+.hidden{display:none}
+.btn-row{display:flex;flex-wrap:wrap;gap:8px}
+.two-col{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+canvas{display:block;width:100%;max-width:100%;border-radius:10px;background:#0f172a}
+@media (max-width:900px){.two-col{grid-template-columns:1fr}.inp-grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="page">
+  <h1>LDA + KNN Posture Classifier</h1>
+  <p class="subtitle">Browser classifier rebuilt from Fulldata using 6 shared IMU axes. CSV uploads from nano33ble are supported.</p>
+
+  <div class="card">
+    <div class="card-title">Training Data</div>
+    <div class="stats-row">
+      <div class="stat-box"><div class="stat-num green" id="ng">0</div><div class="stat-label">Good Samples</div></div>
+      <div class="stat-box"><div class="stat-num red" id="nb">0</div><div class="stat-label">Bad Samples</div></div>
+      <div class="stat-box"><div class="stat-num blue">12</div><div class="stat-label">Input Features</div></div>
+      <div class="stat-box"><div class="stat-num amber">1</div><div class="stat-label">LDA Axis</div></div>
+    </div>
+    <div style="margin-top:14px">
+      <span class="tag">6 means</span><span class="tag">6 std values</span>
+      <span class="tag">z-score normalize</span><span class="tag">LDA projection</span><span class="tag">KNN on 1-D score</span>
+      <span class="tag">best K = 3</span>
+    </div>
+    <div style="margin-top:14px;padding:14px 16px;background:rgba(96,165,250,.08);border:1px solid #1d4ed8;border-radius:9px">
+      <div style="font-size:.82rem;color:#93c5fd;font-weight:600;margin-bottom:6px">Reference Samples</div>
+      <div style="font-size:.74rem;color:#94a3b8;margin-bottom:12px">Click a known sample to project it onto the learned LDA axis and verify the browser classifier.</div>
+      <div id="test-btns" class="btn-row"></div>
+      <div id="test-summary" style="margin-top:10px;font-size:.8rem;color:#94a3b8"></div>
+    </div>
+  </div>
+
+  <div class="two-col">
+    <div class="card">
+      <div class="card-title">Classify Unknown Posture</div>
+      <div class="dropzone" id="dz" onclick="document.getElementById('fi').click()">
+        <div class="dz-main">Drop a CSV recording here, or click to browse</div>
+        <div class="dz-sub">Expected columns: roll_dps, pitch_dps, yaw_dps, accel_x_g, accel_y_g, accel_z_g. The classifier ignores distance_cm.</div>
+      </div>
+      <input type="file" id="fi" accept=".csv" style="display:none">
+
+      <div class="or">OR enter engineered features manually</div>
+      <div class="inp-grid" id="manual-grid"></div>
+      <div class="k-row">
+        <label>K neighbours:</label>
+        <select id="ksel"></select>
+      </div>
+      <button class="btn" onclick="classifyManual()">Classify Manual Input</button>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Projection Notes</div>
+      <p style="font-size:.85rem;color:#cbd5e1;line-height:1.65">
+        Each recording is summarized into a 12-dimensional Mean + Std feature vector from the 6 shared IMU axes.
+        LDA learns one direction that best separates labeled samples, then KNN compares neighbors on that 1-D score.
+      </p>
+      <table style="margin-top:14px">
+        <thead><tr><th>Stage</th><th>Meaning</th></tr></thead>
+        <tbody>
+          <tr><td>Mean + Std</td><td>Captures center point and within-recording variation.</td></tr>
+          <tr><td>LDA score</td><td>Compresses 12 features into one discriminative axis.</td></tr>
+          <tr><td>KNN</td><td>Finds nearest scores and votes good/bad.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div id="res" class="hidden">
+    <div class="card">
+      <div class="card-title">Result</div>
+      <div class="result-banner" id="banner">
+        <div class="result-label" id="rlabel"></div>
+        <div class="result-sub" id="rsub"></div>
+      </div>
+      <div id="votes"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">LDA Projection View</div>
+      <canvas id="plot" width="980" height="280"></canvas>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Feature Comparison</div>
+      <table>
+        <thead><tr><th>Feature</th><th>Your Input</th><th>Good Avg</th><th>Bad Avg</th><th>Closer To</th></tr></thead>
+        <tbody id="ftbl"></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <div class="card-title">Nearest Neighbours (K = <span id="kdisp">3</span>)</div>
+      <table>
+        <thead><tr><th>#</th><th>Label</th><th>Source</th><th>LDA Distance</th><th>LDA Score</th><th>Round</th></tr></thead>
+        <tbody id="ntbl"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+const TRAINING = [{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_1","round_id":"1","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.524814,-0.000196,-0.238943,-0.334647,-0.939546,-0.035695,13.438164,17.68071,8.511033,0.100736,0.056648,0.156244],"score":-0.40871917},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_2","round_id":"2","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.279099,0.3216,-0.368219,-0.137626,-0.999519,-0.076285,5.125565,7.165459,4.877085,0.073245,0.032464,0.069183],"score":-1.02897912},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_3","round_id":"3","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.473562,0.042542,-0.246209,-0.197082,-0.995431,-0.044976,1.45934,1.358568,2.187213,0.020629,0.008875,0.019101],"score":0.51410716},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_4","round_id":"4","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.538687,0.149318,-0.257654,0.436249,-0.855821,-0.314789,1.04757,1.805319,1.267437,0.020854,0.014839,0.014749],"score":-0.59018523},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_5","round_id":"5","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.512712,0.114716,-0.241651,-0.275688,-0.976369,-0.024108,1.130566,1.786716,1.273174,0.018097,0.008106,0.017051],"score":0.64546205},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_6","round_id":"6","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.49906,0.126843,-0.250425,-0.292101,-0.970203,-0.049114,1.493969,2.061896,1.31063,0.028293,0.011038,0.015383],"score":0.54689648},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_7","round_id":"7","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.537721,0.066129,-0.253405,-0.397485,-0.915712,-0.171635,0.973847,1.178199,0.998527,0.021065,0.007632,0.023961],"score":0.75644353},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_8","round_id":"8","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.469505,0.047856,-0.25438,-0.399018,-0.908992,-0.204734,1.278492,0.674112,0.997537,0.019764,0.009573,0.011216],"score":0.81402046},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_9","round_id":"9","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.529921,0.119806,-0.218301,-0.121132,-1.005712,-0.04806,3.50277,6.923812,4.512393,0.034324,0.015065,0.030279],"score":0.3940511},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_10","round_id":"10","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.560522,0.008505,-0.249047,-0.153451,-1.002778,-0.041948,1.624723,2.278396,1.95751,0.017559,0.009667,0.022254],"score":0.57986996},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_11","round_id":"11","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.512681,0.033074,-0.164226,-0.037459,-0.995941,-0.191494,2.897388,8.502391,3.143364,0.043853,0.013692,0.023496],"score":-0.07275831},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_12","round_id":"12","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.892149,-0.875,-0.03091,-0.339855,-0.949823,-0.038001,8.424873,17.849807,7.884654,0.079953,0.035358,0.060996],"score":2.93714717},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_13","round_id":"13","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.458548,0.022771,-0.136958,-0.407645,-0.926039,0.012319,5.295841,6.376034,5.7515,0.05019,0.03076,0.039259],"score":1.31117591},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_14","round_id":"14","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.523279,0.218114,-0.277915,-0.424077,-0.912704,-0.063443,7.305158,4.53046,5.368315,0.06276,0.034279,0.08227],"score":0.20482117},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_15","round_id":"15","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.701592,0.381324,-0.592814,-0.297587,-0.939269,0.030306,27.863979,66.46228,20.849046,0.22441,0.106213,0.141566],"score":0.85162164},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_16","round_id":"16","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.49246,0.09708,-0.168331,-0.31698,-0.951315,0.067971,13.164392,18.777371,10.980265,0.120525,0.07346,0.0641],"score":1.06329049},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_17","round_id":"17","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.516676,0.07255,-0.24951,-0.13537,-0.992793,-0.161014,0.872222,1.125853,0.922435,0.030078,0.004697,0.01809],"score":-0.08992023},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_18","round_id":"18","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.370587,0.128903,-0.188604,-0.380194,-0.935801,-0.044266,2.791347,4.24425,2.177454,0.062369,0.02552,0.039207],"score":0.21161314},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_1","round_id":"1","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.494684,0.10013,-0.435908,-0.044593,-0.994215,-0.132286,10.580087,19.594935,6.27472,0.104709,0.035342,0.11326],"score":-1.28419205},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_2","round_id":"2","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.60288,0.110552,-0.283967,-0.12648,-0.979528,-0.213699,9.040065,16.877893,4.532392,0.050953,0.02515,0.090114],"score":-0.65543245},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_3","round_id":"3","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.50994,0.109916,-0.216005,0.243117,-0.965507,-0.195053,0.79894,1.36634,1.12869,0.016586,0.007801,0.013309],"score":-0.50208678},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_4","round_id":"4","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.532438,0.052856,-0.235067,0.10834,-0.988376,-0.204672,0.513499,0.513374,0.838839,0.012914,0.005861,0.016253],"score":-0.31729667},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_5","round_id":"5","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.544529,0.11143,-0.243353,-0.182302,-0.989293,-0.13574,0.530058,0.99889,0.573033,0.013783,0.003913,0.024316],"score":0.07447916},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_6","round_id":"6","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.57,-0.006841,-0.251786,-0.071541,-0.982449,-0.242814,1.416633,1.964425,1.240257,0.015852,0.009518,0.023713],"score":0.04213719},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_7","round_id":"7","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.543254,0.009268,-0.271768,-0.395153,-0.911348,-0.200965,1.172584,1.693285,1.101165,0.018875,0.007873,0.019158],"score":0.92232913},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_8","round_id":"8","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.491201,0.104809,-0.289356,-0.311909,-0.922489,-0.272774,9.045401,11.877284,5.311105,0.04418,0.021133,0.059832],"score":0.05484811},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_9","round_id":"9","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.515122,0.061848,-0.208211,0.058142,-1.010408,-0.085323,1.234223,2.386003,1.253045,0.015661,0.006629,0.020485],"score":-0.14847595},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_10","round_id":"10","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.556346,0.138398,-0.228092,0.120944,-0.997026,-0.0984,4.910813,10.680192,4.081372,0.07539,0.01877,0.087527],"score":-1.26785255},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_11","round_id":"11","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.512135,0.053271,-0.190659,0.007454,-0.975382,-0.274978,2.032844,2.800451,3.092019,0.052665,0.013355,0.027701],"score":-0.47566548},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_12","round_id":"12","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.535382,0.168476,-0.341556,-0.009499,-0.96521,-0.307149,1.442328,2.603374,2.184428,0.050739,0.011399,0.030762],"score":-0.70455243},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_13","round_id":"13","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.650458,0.531858,0.248933,-0.31219,-0.910921,-0.054027,16.300451,16.686533,12.612013,0.164763,0.112407,0.25473],"score":-2.22143615},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_14","round_id":"14","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.129602,-0.203222,0.197085,-0.457032,-0.843927,0.002838,30.517014,20.212224,16.565708,0.170109,0.114051,0.257644],"score":-1.39432454},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_15","round_id":"15","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.555736,-0.06042,-0.162381,-0.076891,-0.997974,-0.114625,11.757937,26.672169,8.414488,0.11665,0.034057,0.067759],"score":-0.1219239},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_16","round_id":"16","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.308425,-0.193204,-0.012035,-0.148546,-0.984298,-0.013535,16.177183,32.798993,12.234455,0.187481,0.045273,0.090797],"score":-0.43242394},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_17","round_id":"17","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.517798,0.128707,-0.242883,0.03072,-0.98146,-0.241697,2.238662,4.173575,2.44391,0.073212,0.009645,0.033146],"score":-0.96426462},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_18","round_id":"18","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.51205,0.119202,-0.148249,-0.140269,-0.977305,-0.233778,1.039088,1.333512,1.634557,0.025325,0.007063,0.01539],"score":-0.09227485},{"label":"bad","name":"bad_posture_nano33ble_20260528_162552__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_162552.csv","f":[1.291443,1.597148,1.535067,-0.065822,0.799211,-0.269312,7.757022,9.74618,12.730418,0.416012,0.233265,0.2139],"score":-1.51986825},{"label":"bad","name":"bad_posture_nano33ble_20260528_162713__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_162713.csv","f":[0.584087,2.1067,0.814405,-0.483484,0.461575,-0.58057,5.28332,8.154301,7.927853,0.454662,0.167533,0.098168],"score":-2.51413427},{"label":"bad","name":"bad_posture_nano33ble_20260528_162828__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_162828.csv","f":[1.573534,1.720938,2.037688,0.511876,0.396181,-0.673183,3.467669,9.899964,8.816292,0.166025,0.238378,0.22294],"score":-3.79683272},{"label":"bad","name":"bad_posture_nano33ble_20260528_163500__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_163500.csv","f":[1.175042,1.736181,1.390787,-0.062529,0.938258,-0.377152,0.71516,1.486454,2.133124,0.051146,0.010981,0.025041],"score":1.39755733},{"label":"bad","name":"bad_posture_nano33ble_20260528_163616__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_163616.csv","f":[1.315101,1.75151,1.177349,-0.098591,0.712433,-0.692366,1.239766,1.964103,4.645945,0.192034,0.036022,0.055263],"score":-1.52457797},{"label":"bad","name":"bad_posture_nano33ble_20260528_163727__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_163727.csv","f":[1.285092,1.610888,0.698157,0.645142,0.623819,-0.358224,1.722293,5.64595,3.666807,0.171534,0.101385,0.151873],"score":-2.43427531},{"label":"bad","name":"bad_posture_nano33ble_20260528_164518__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_164518.csv","f":[0.132383,1.718456,1.123154,0.102601,-0.422466,-0.87448,4.831035,0.734547,2.422587,0.0516,0.238959,0.033667],"score":-1.98654466},{"label":"bad","name":"bad_posture_nano33ble_20260528_164631__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_164631.csv","f":[1.818624,1.947819,2.352852,0.552601,0.440839,-0.670185,3.806283,1.756602,7.570763,0.097999,0.227568,0.048145],"score":-2.08980184},{"label":"bad","name":"bad_posture_nano33ble_20260528_164744__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_164744.csv","f":[0.723658,1.79396,1.540772,0.043523,0.036728,-1.018322,2.255216,0.547934,1.20904,0.018546,0.04389,0.01016],"score":-2.84717977},{"label":"bad","name":"bad_posture_nano33ble_20260528_165615 ข้าวปั้น (2)__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_165615 ข้าวปั้น (2).csv","f":[1.698826,1.554362,1.723658,0.060688,0.834597,0.506091,3.102902,1.220902,1.051745,0.036907,0.034892,0.129302],"score":0.67673866},{"label":"bad","name":"bad_posture_nano33ble_20260528_165615 ข้าวปั้น (3)__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_165615 ข้าวปั้น (3).csv","f":[1.175209,1.941374,0.960804,0.172915,0.879246,-0.46191,3.424905,1.147927,1.317847,0.041077,0.015333,0.040924],"score":0.06576603},{"label":"bad","name":"bad_posture_nano33ble_20260528_165615 ข้าวปั้น__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_165615 ข้าวปั้น.csv","f":[1.498322,2.268289,1.110403,0.169732,0.981258,-0.074161,1.81191,2.412061,1.155854,0.037528,0.015159,0.065378],"score":0.02549819},{"label":"bad","name":"bad_posture_nano33ble_20260528_191111__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_191111.csv","f":[1.052051,1.727081,1.364038,-0.197324,0.36916,-0.933732,2.955669,2.740805,3.468548,0.018873,0.04034,0.020339],"score":-0.98622853},{"label":"bad","name":"bad_posture_nano33ble_20260528_191222__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_191222.csv","f":[0.765644,1.732121,1.39428,-0.258568,0.369337,-0.919076,3.13246,2.744446,2.096861,0.021629,0.03216,0.021475],"score":-0.77508776},{"label":"bad","name":"bad_posture_nano33ble_20260528_191330__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_191330.csv","f":[1.277505,1.533521,1.916539,-0.115561,0.399795,-0.8726,8.716476,7.428668,2.464415,0.081732,0.252788,0.206093],"score":-2.41624209},{"label":"bad","name":"bad_posture_nano33ble_20260528_192149__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_192149.csv","f":[0.920769,1.837,1.546885,0.026615,0.681696,-0.70165,11.725609,16.041816,7.154058,0.077065,0.150289,0.231239],"score":-1.52407454},{"label":"bad","name":"bad_posture_nano33ble_20260528_192305__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_192305.csv","f":[1.325759,1.686505,1.753057,-0.148297,0.547328,-0.818774,11.816252,10.897592,9.817498,0.157554,0.107755,0.13325],"score":-2.202385},{"label":"bad","name":"bad_posture_nano33ble_20260528_192425__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_192425.csv","f":[1.061745,2.548539,1.993037,-0.019804,0.603349,-0.74469,17.825435,25.308027,8.607152,0.166063,0.246945,0.189217],"score":-2.81846778},{"label":"bad","name":"bad_posture_nano33ble_20260528_193249__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_193249.csv","f":[0.974096,1.93992,1.623454,0.023502,0.730932,-0.645181,9.316158,2.335696,3.831613,0.049447,0.148125,0.258025],"score":-2.19434011},{"label":"bad","name":"bad_posture_nano33ble_20260528_193415__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_193415.csv","f":[1.787541,1.846802,1.772714,0.17468,0.783989,0.543472,6.452296,1.794221,3.287044,0.066939,0.045893,0.158886],"score":-0.73732723},{"label":"bad","name":"bad_posture_nano33ble_20260528_193529__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_193529.csv","f":[0.633259,1.74429,1.645288,0.044501,0.940072,-0.326646,14.354483,8.90455,4.474936,0.04477,0.057307,0.168112],"score":0.38315392},{"label":"bad","name":"bad_posture_nano33ble_20260528_194334__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_194334.csv","f":[1.140807,1.875336,1.964778,0.043066,0.588443,-0.821769,5.675986,19.671239,12.053438,0.079916,0.084326,0.099904],"score":-0.62086205},{"label":"bad","name":"bad_posture_nano33ble_20260528_194441__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_194441.csv","f":[0.438468,3.307496,1.440362,-0.818217,0.446738,-0.397455,4.289449,9.53249,4.839062,0.120769,0.05966,0.063474],"score":-1.35321825},{"label":"bad","name":"bad_posture_nano33ble_20260528_194642__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_194642.csv","f":[1.289121,2.050166,2.154442,-0.441392,0.769781,-0.15495,6.292341,12.699193,13.796115,0.387142,0.128515,0.231524],"score":-2.51438649},{"label":"bad","name":"bad_posture_nano33ble_20260528_195324__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_195324.csv","f":[0.962119,1.756802,1.322439,0.803147,0.568174,-0.134922,1.39205,0.169067,0.499434,0.009077,0.012104,0.015869],"score":-0.56739082},{"label":"bad","name":"bad_posture_nano33ble_20260528_195434__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_195434.csv","f":[0.970614,1.650495,1.854653,-0.192325,0.919263,-0.394356,1.055539,1.502272,2.331221,0.050737,0.012076,0.016866],"score":1.87773284},{"label":"bad","name":"bad_posture_nano33ble_20260528_195544__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_195544.csv","f":[1.003691,1.661131,1.735493,-0.055194,-0.266027,-0.980259,0.191378,0.145218,0.092114,0.015119,0.006511,0.001589],"score":-4.47886295},{"label":"bad","name":"bad_posture_nano33ble_20260528_200505__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_200505.csv","f":[1.05992,1.712048,1.299357,0.050386,0.565779,-0.849948,1.675709,2.961992,1.609769,0.013399,0.006764,0.0096],"score":-0.69086457},{"label":"bad","name":"bad_posture_nano33ble_20260528_200623__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_200623.csv","f":[0.657702,2.593249,1.517046,-0.030056,0.659914,-0.756352,7.124846,20.909618,13.512024,0.04413,0.126439,0.144871],"score":0.05425489},{"label":"bad","name":"bad_posture_nano33ble_20260528_200749__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_200749.csv","f":[0.930007,1.826462,1.712098,-0.048516,0.623238,-0.808648,1.934545,2.064834,1.984907,0.035324,0.043798,0.037653],"score":-0.55498998},{"label":"bad","name":"bad_posture_nano33ble_20260528_201510__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_201510.csv","f":[0.997584,1.941142,1.774488,-0.042917,0.455996,-0.905527,5.245729,12.466577,7.999804,0.058632,0.105662,0.074354],"score":-0.97957581},{"label":"bad","name":"bad_posture_nano33ble_20260528_201623__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_201623.csv","f":[0.686434,2.11062,1.520194,-0.04588,0.82207,-0.600911,2.596008,12.288654,5.636257,0.030898,0.031873,0.047874],"score":1.21445665},{"label":"bad","name":"bad_posture_nano33ble_20260528_201735__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_201735.csv","f":[0.806742,1.998497,1.316328,0.232624,0.592218,-0.777766,6.885869,11.191104,8.737844,0.100639,0.099324,0.092256],"score":-0.92517227},{"label":"bad","name":"bad_posture_nano33ble_20260528_202445__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_202445.csv","f":[0.3858,1.966145,1.688688,0.00931,0.601877,-0.792647,8.586823,14.793823,5.752444,0.068114,0.152994,0.170469],"score":-0.62016899},{"label":"bad","name":"bad_posture_nano33ble_20260528_202549__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_202549.csv","f":[0.870799,1.952348,1.384885,0.134386,0.693278,-0.732166,5.724278,5.358639,3.114917,0.036091,0.048234,0.050855],"score":-0.50436383},{"label":"bad","name":"bad_posture_nano33ble_20260528_202653__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_202653.csv","f":[0.957277,1.732216,1.299755,0.466333,0.735119,-0.492302,3.529884,2.09177,2.792309,0.100514,0.072039,0.063549],"score":-0.65798838},{"label":"bad","name":"bad_posture_nano33ble_20260528_203555__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_203555.csv","f":[0.953738,1.651326,1.758199,0.027408,0.846728,-0.565189,1.309372,1.757592,1.234371,0.021405,0.022078,0.035484],"score":0.88770149},{"label":"bad","name":"bad_posture_nano33ble_20260528_203721__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_203721.csv","f":[0.881953,1.781713,1.891517,0.010424,0.816827,-0.595702,4.305221,3.435598,5.084824,0.07447,0.059355,0.095022],"score":0.05416389},{"label":"bad","name":"bad_posture_nano33ble_20260528_203827__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_203827.csv","f":[1.115783,2.770161,1.622651,-0.000811,0.906992,-0.402506,8.120094,23.054426,5.083641,0.12488,0.067581,0.180949],"score":-2.41648075},{"label":"bad","name":"bad_posture_nano33ble_20260528_204746__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_204746.csv","f":[1.021788,1.782452,1.561167,-0.068069,0.629631,-0.7978,4.407958,2.05722,1.805131,0.018738,0.07751,0.06361],"score":-0.47156314},{"label":"bad","name":"bad_posture_nano33ble_20260528_204859__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_204859.csv","f":[0.728199,1.745936,1.775932,0.180503,0.393116,-0.894948,9.229295,10.645103,9.246206,0.17394,0.122489,0.088622],"score":-2.13466046},{"label":"bad","name":"bad_posture_nano33ble_20260528_205010__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_205010.csv","f":[0.763331,1.477606,1.749849,-0.307156,0.605385,-0.764403,1.336634,0.884241,0.532359,0.023345,0.047207,0.047011],"score":0.55441641},{"label":"bad","name":"bad_posture_nano33ble_20260528_205824__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_205824.csv","f":[1.060272,3.161799,1.448309,0.009175,0.760743,-0.678441,2.700602,16.91993,5.851301,0.063901,0.02514,0.048254],"score":-1.90296335},{"label":"bad","name":"bad_posture_nano33ble_20260528_205939__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_205939.csv","f":[1.109279,1.681442,1.975729,0.051033,0.594453,-0.825377,2.486034,4.214922,2.88858,0.03568,0.07673,0.057532],"score":-0.81336651},{"label":"bad","name":"bad_posture_nano33ble_20260528_210052__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_210052.csv","f":[0.95933,1.774442,1.707018,-0.139442,0.789697,-0.624478,2.015596,3.683152,1.871696,0.090956,0.03963,0.059539],"score":-0.1373714},{"label":"bad","name":"bad_posture_nano33ble_20260528_211353__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_211353.csv","f":[0.971678,1.823657,1.55506,-0.096539,0.597968,-0.821762,0.83636,0.977855,0.914117,0.028163,0.018889,0.013569],"score":-0.58282767},{"label":"bad","name":"bad_posture_nano33ble_20260528_211506__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_211506.csv","f":[0.991752,1.570111,1.664498,-0.098831,0.580855,-0.835123,1.539456,2.360493,1.453427,0.018228,0.026173,0.021977],"score":-0.20361508},{"label":"bad","name":"bad_posture_nano33ble_20260528_211613__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_211613.csv","f":[1.010413,1.803143,1.536189,-0.07233,0.645218,-0.788071,0.978197,2.332363,1.865579,0.017458,0.010389,0.010312],"score":-0.14288833},{"label":"bad","name":"bad_posture_nano33ble_20260528_213136__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_213136.csv","f":[1.062866,1.720867,1.80688,0.035416,0.644512,-0.791745,0.923559,0.442722,0.575288,0.007884,0.017136,0.015799],"score":-0.53451406},{"label":"bad","name":"bad_posture_nano33ble_20260528_213249__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_213249.csv","f":[1.021198,1.694805,1.696739,-0.264972,0.616204,-0.775965,0.313025,0.355497,0.274772,0.008415,0.008191,0.005343],"score":0.07261417},{"label":"bad","name":"bad_posture_nano33ble_20260528_213359__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_213359.csv","f":[0.919732,1.717012,1.66671,-0.009244,0.392573,-0.944512,0.828124,0.559403,0.585255,0.015566,0.023038,0.01239],"score":-1.53059352},{"label":"good","name":"good_posture_nano33ble_20260528_162213__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_162213.csv","f":[1.149497,1.729362,1.287081,-0.021275,0.921762,-0.419614,2.322884,5.612022,1.047825,0.01871,0.018128,0.057853],"score":1.06281367},{"label":"good","name":"good_posture_nano33ble_20260528_162321__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_162321.csv","f":[1.072148,1.788591,1.217114,0.043876,0.924497,-0.409899,2.022606,9.363323,3.941324,0.045402,0.008799,0.024488],"score":1.63091901},{"label":"good","name":"good_posture_nano33ble_20260528_162427__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_162427.csv","f":[1.022613,1.785595,1.467504,0.033534,0.915645,-0.41397,2.625058,3.885211,6.179009,0.09921,0.030244,0.044509],"score":1.17340167},{"label":"good","name":"good_posture_nano33ble_20260528_163124__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_163124.csv","f":[1.053691,1.676342,1.622651,-0.088054,0.783389,-0.648356,0.499332,0.953408,0.664922,0.008703,0.01396,0.015651],"score":0.75358981},{"label":"good","name":"good_posture_nano33ble_20260528_163230__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_163230.csv","f":[1.037584,1.732047,1.601678,-0.058003,0.87,-0.523372,0.415065,0.992571,1.00562,0.021123,0.012585,0.019244],"score":1.14779299},{"label":"good","name":"good_posture_nano33ble_20260528_163339__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_163339.csv","f":[1.240034,1.91407,1.3933,-0.069414,0.941977,-0.367387,0.957482,1.875247,1.586244,0.035252,0.011421,0.022696],"score":1.15267171},{"label":"good","name":"good_posture_nano33ble_20260528_164124__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_164124.csv","f":[1.023244,1.930268,1.647826,0.056371,0.950067,-0.342977,1.398618,4.837908,1.69977,0.035415,0.013563,0.033619],"score":1.14452364},{"label":"good","name":"good_posture_nano33ble_20260528_164229__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_164229.csv","f":[1.109076,1.78437,1.484538,0.018538,0.91605,-0.436672,0.308292,0.834472,0.356966,0.007314,0.005024,0.008423],"score":1.36258929},{"label":"good","name":"good_posture_nano33ble_20260528_164343__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_164343.csv","f":[0.458054,1.797819,1.607886,0.06401,0.749564,-0.676242,5.712513,0.522428,1.121939,0.019348,0.01981,0.059663],"score":0.13542914},{"label":"good","name":"good_posture_nano33ble_20260528_165048 ข้าวปั้น__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_165048 ข้าวปั้น.csv","f":[1.003691,1.712584,1.398993,0.044933,0.91307,-0.441896,0.184154,0.19855,0.208218,0.007868,0.005833,0.012649],"score":1.53648541},{"label":"good","name":"good_posture_nano33ble_20260528_165207 ข้าวปั้น__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_165207 ข้าวปั้น.csv","f":[1.220268,2.023618,1.059631,0.048911,0.940302,-0.372697,1.042469,1.424456,1.013111,0.012746,0.00992,0.025393],"score":1.01034847},{"label":"good","name":"good_posture_nano33ble_20260528_165329 ข้าวปั้น__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_165329 ข้าวปั้น.csv","f":[1.096656,1.788796,1.311873,0.051254,0.938946,-0.372174,0.792812,0.685462,0.634548,0.006664,0.009256,0.021018],"score":1.52696718},{"label":"good","name":"good_posture_nano33ble_20260528_190610__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_190610.csv","f":[1.028555,1.790895,1.587873,-0.085874,0.624045,-0.806168,1.650048,2.155238,2.22399,0.013349,0.01838,0.015534],"score":-0.21461151},{"label":"good","name":"good_posture_nano33ble_20260528_190737__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_190737.csv","f":[0.997171,1.682245,1.466841,-0.133138,0.651793,-0.776379,2.591189,1.22298,1.764288,0.01353,0.019023,0.020092],"score":0.1332688},{"label":"good","name":"good_posture_nano33ble_20260528_190900__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_190900.csv","f":[0.962686,1.718792,1.373186,-0.13333,0.634051,-0.791879,1.100049,1.007477,1.440506,0.010227,0.008424,0.009088],"score":0.16529903},{"label":"good","name":"good_posture_nano33ble_20260528_191741__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_191741.csv","f":[1.093663,1.678285,1.494888,0.000634,0.920368,-0.426924,1.969043,1.352999,1.117622,0.021399,0.021514,0.042031],"score":1.24182657},{"label":"good","name":"good_posture_nano33ble_20260528_191853__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_191853.csv","f":[1.052141,1.521192,1.511391,0.005408,0.958375,-0.326362,4.140792,3.159783,1.735337,0.033711,0.012467,0.03285],"score":1.82641411},{"label":"good","name":"good_posture_nano33ble_20260528_191959__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_191959.csv","f":[0.888874,1.798878,1.450471,0.033176,0.913311,-0.428582,4.893456,4.441896,2.242302,0.023627,0.037456,0.096678],"score":0.76885278},{"label":"good","name":"good_posture_nano33ble_20260528_192923__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_192923.csv","f":[0.799897,1.692721,1.550903,-0.026696,0.998776,-0.125023,2.259298,1.280501,0.838066,0.012321,0.008574,0.081612],"score":2.04599248},{"label":"good","name":"good_posture_nano33ble_20260528_193036__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_193036.csv","f":[0.89723,1.612752,1.634045,-0.018055,1.003803,-0.069486,1.150525,0.589751,0.584869,0.019072,0.005341,0.054271],"score":2.38626681},{"label":"good","name":"good_posture_nano33ble_20260528_193141__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_193141.csv","f":[0.833868,1.759349,1.617369,-0.014913,0.961407,-0.316856,4.262914,2.152821,2.108061,0.017805,0.017131,0.072543],"score":1.5030283},{"label":"good","name":"good_posture_nano33ble_20260528_193927__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_193927.csv","f":[0.914331,1.310095,1.950238,0.033618,0.650851,-0.784264,5.592416,9.554834,6.046086,0.022983,0.047809,0.05303],"score":0.75972973},{"label":"good","name":"good_posture_nano33ble_20260528_194043__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_194043.csv","f":[0.992117,1.534613,1.637948,0.072385,0.802815,-0.616124,6.540005,12.674553,6.957985,0.038203,0.042924,0.071175],"score":1.04471074},{"label":"good","name":"good_posture_nano33ble_20260528_194213__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_194213.csv","f":[0.975055,1.72468,1.528477,0.090887,0.806645,-0.614494,0.988182,0.493405,0.979551,0.009586,0.009585,0.013824],"score":0.68296042},{"label":"good","name":"good_posture_nano33ble_20260528_194952__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_194952.csv","f":[0.900454,1.674804,1.875713,-0.051673,0.944081,-0.376084,0.832485,0.417177,0.473281,0.012583,0.009841,0.026638],"score":1.79234782},{"label":"good","name":"good_posture_nano33ble_20260528_195059__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_195059.csv","f":[0.98438,1.702536,1.834461,-0.010274,0.990519,-0.202689,3.259177,1.362931,1.960509,0.022001,0.007885,0.055248],"score":1.73571104},{"label":"good","name":"good_posture_nano33ble_20260528_195205__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_195205.csv","f":[0.660713,1.748344,1.827631,-0.004151,0.960075,0.264952,4.422691,0.931358,1.269432,0.015303,0.041258,0.086582],"score":2.82637982},{"label":"good","name":"good_posture_nano33ble_20260528_200114__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_200114.csv","f":[0.936179,2.252972,1.528759,0.010072,0.838257,-0.580459,3.063821,6.484723,2.955515,0.013054,0.020999,0.033119],"score":0.31927766},{"label":"good","name":"good_posture_nano33ble_20260528_200223__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_200223.csv","f":[1.084606,1.730247,1.551003,0.019765,0.87495,-0.521678,0.393473,0.246369,0.342826,0.003555,0.005983,0.009103],"score":1.12387592},{"label":"good","name":"good_posture_nano33ble_20260528_200340__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_200340.csv","f":[0.963013,1.755959,1.618573,-0.0012,0.735887,-0.708015,1.370341,2.315402,1.045123,0.013746,0.025314,0.027105],"score":0.23344528},{"label":"good","name":"good_posture_nano33ble_20260528_201140__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_201140.csv","f":[0.594405,1.901682,1.851761,0.069351,0.773451,-0.63624,14.760268,12.891409,9.86611,0.079537,0.088359,0.142607],"score":-0.1613732},{"label":"good","name":"good_posture_nano33ble_20260528_201253__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_201253.csv","f":[0.80439,1.825447,1.849145,0.101146,0.854798,-0.533869,4.473818,9.066689,6.001892,0.078743,0.032158,0.052926],"score":0.7231112},{"label":"good","name":"good_posture_nano33ble_20260528_201402__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_201402.csv","f":[0.906622,1.738254,1.744173,0.04764,0.594536,-0.829127,2.096008,6.010541,2.947708,0.034674,0.034553,0.030415],"score":-0.49490548},{"label":"good","name":"good_posture_nano33ble_20260528_202049__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_202049.csv","f":[1.224957,1.733088,1.795545,0.023408,0.93314,-0.3734,3.997664,9.394868,4.242675,0.073413,0.032075,0.128428],"score":-0.09719845},{"label":"good","name":"good_posture_nano33ble_20260528_202232__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_202232.csv","f":[1.040642,1.905169,1.876649,0.012955,0.985566,-0.210597,4.829394,8.406258,4.589183,0.066846,0.015757,0.072684],"score":1.05101859},{"label":"good","name":"good_posture_nano33ble_20260528_202340__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_202340.csv","f":[1.171755,1.805789,1.936181,0.020859,0.922605,-0.422003,3.394664,9.527713,4.425914,0.035078,0.033636,0.074682],"score":0.82541311},{"label":"good","name":"good_posture_nano33ble_20260528_203119__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_203119.csv","f":[0.888848,1.775872,1.588605,0.014059,0.920381,-0.43335,1.311797,2.978667,1.012655,0.010913,0.011948,0.026462],"score":1.58177155},{"label":"good","name":"good_posture_nano33ble_20260528_203234__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_203234.csv","f":[0.897188,1.70705,1.714588,0.052877,0.97784,-0.255448,1.938804,1.795588,1.180654,0.016178,0.010399,0.042185],"score":1.87191468},{"label":"good","name":"good_posture_nano33ble_20260528_203413__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_203413.csv","f":[0.951578,1.719454,1.671118,0.065968,0.963793,-0.301493,3.005616,1.761548,2.091545,0.019038,0.02069,0.050693],"score":1.64470245},{"label":"good","name":"good_posture_nano33ble_20260528_204242__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_204242.csv","f":[1.032991,1.743488,1.530677,0.010651,0.853963,-0.54527,2.99997,5.845564,2.106094,0.043625,0.047586,0.086178],"score":0.30271062},{"label":"good","name":"good_posture_nano33ble_20260528_204432__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_204432.csv","f":[0.875751,2.00897,1.487725,-0.008996,0.871494,-0.52388,0.989169,2.159831,0.619251,0.02336,0.023684,0.045018],"score":0.59311139},{"label":"good","name":"good_posture_nano33ble_20260528_204610__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_204610.csv","f":[0.923445,1.926723,1.278151,0.166609,0.832277,-0.551303,2.792641,5.044991,3.184387,0.042393,0.034461,0.069316],"score":0.16505099},{"label":"good","name":"good_posture_nano33ble_20260528_205440__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_205440.csv","f":[0.989228,1.877286,1.889269,0.05504,0.850547,-0.558764,1.450538,1.688352,1.436921,0.015608,0.018433,0.031845],"score":0.46593378},{"label":"good","name":"good_posture_nano33ble_20260528_205549__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_205549.csv","f":[1.176495,1.687259,1.95322,0.10511,0.968017,-0.271007,1.44784,3.279754,2.326573,0.032798,0.022168,0.068432],"score":1.04563217},{"label":"good","name":"good_posture_nano33ble_20260528_205704__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_205704.csv","f":[1.00624,1.754639,1.801149,0.095439,0.927176,-0.399376,2.962199,2.728104,1.32276,0.025277,0.02081,0.05515],"score":0.81619101},{"label":"good","name":"good_posture_nano33ble_20260528_210952__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_210952.csv","f":[1.024495,1.65759,1.78807,-0.022124,0.918193,-0.425929,4.938305,6.226232,3.847746,0.037915,0.041586,0.088393],"score":1.04212487},{"label":"good","name":"good_posture_nano33ble_20260528_211125__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_211125.csv","f":[0.868304,1.759087,1.610826,0.002817,0.90623,-0.45393,2.243355,1.487168,1.885326,0.016911,0.029382,0.066806],"score":1.18456367},{"label":"good","name":"good_posture_nano33ble_20260528_211242__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_211242.csv","f":[0.934167,1.771228,1.574518,0.047241,0.925816,-0.412171,1.191216,0.952631,0.942093,0.011081,0.0109,0.024313],"score":1.50981452},{"label":"good","name":"good_posture_nano33ble_20260528_212754__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_212754.csv","f":[0.937342,1.730838,1.713661,0.038274,0.861714,-0.538806,1.220982,1.024409,0.788404,0.009591,0.024864,0.043034],"score":0.87512368},{"label":"good","name":"good_posture_nano33ble_20260528_212903__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_212903.csv","f":[1.033644,1.698757,1.636352,0.043999,0.925455,-0.415193,0.813815,0.413507,0.625644,0.007373,0.006441,0.013292],"score":1.54753478},{"label":"good","name":"good_posture_nano33ble_20260528_213022__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_213022.csv","f":[1.13108,1.828483,1.659027,0.085375,0.902007,-0.459468,0.895702,2.940428,1.074862,0.01467,0.01727,0.034049],"score":0.78589886}];
+const FEAT_MEANS = [0.602809,1.369246,1.125097,-0.033189,0.296069,-0.429483,4.218806,6.152959,3.669693,0.056957,0.044635,0.06409];
+const FEAT_STDS = [0.699962,0.818578,0.830528,0.209685,0.775085,0.30663,4.812647,8.231955,3.684808,0.071025,0.054609,0.059114];
+const GOOD_AVG = [0.586543,1.318622,1.126127,-0.047422,0.398993,-0.356252,3.365292,5.064277,2.855548,0.034167,0.023094,0.046972];
+const BAD_AVG = [0.619074,1.41987,1.124066,-0.018956,0.193145,-0.502715,5.07232,7.241641,4.483838,0.079747,0.066175,0.081209];
+const SENSOR_COLS = ["roll_dps","pitch_dps","yaw_dps","accel_x_g","accel_y_g","accel_z_g"];
+const FEATURE_NAMES = ["roll_dps_mean","pitch_dps_mean","yaw_dps_mean","accel_x_g_mean","accel_y_g_mean","accel_z_g_mean","roll_dps_std","pitch_dps_std","yaw_dps_std","accel_x_g_std","accel_y_g_std","accel_z_g_std"];
+const FEATURE_LABELS = ["Roll Mean","Pitch Mean","Yaw Mean","Accel X Mean","Accel Y Mean","Accel Z Mean","Roll Std","Pitch Std","Yaw Std","Accel X Std","Accel Y Std","Accel Z Std"];
+const TEST_SAMPLES = [{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_2","round_id":"2","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.279099,0.3216,-0.368219,-0.137626,-0.999519,-0.076285,5.125565,7.165459,4.877085,0.073245,0.032464,0.069183],"score":-1.02897912},{"label":"good","name":"good_posture_nano33ble_20260528_202340__round_1","round_id":"1","source":"nano","file_name":"good_posture_nano33ble_20260528_202340.csv","f":[1.171755,1.805789,1.936181,0.020859,0.922605,-0.422003,3.394664,9.527713,4.425914,0.035078,0.033636,0.074682],"score":0.82541311},{"label":"good","name":"exports good_posture_photo_rounds_20260527_160635__round_12","round_id":"12","source":"export","file_name":"exports good_posture_photo_rounds_20260527_160635.csv","f":[-0.892149,-0.875,-0.03091,-0.339855,-0.949823,-0.038001,8.424873,17.849807,7.884654,0.079953,0.035358,0.060996],"score":2.93714717},{"label":"bad","name":"bad_posture_nano33ble_20260528_195544__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_195544.csv","f":[1.003691,1.661131,1.735493,-0.055194,-0.266027,-0.980259,0.191378,0.145218,0.092114,0.015119,0.006511,0.001589],"score":-4.47886295},{"label":"bad","name":"exports bad_posture_photo_rounds_20260527_161007__round_2","round_id":"2","source":"export","file_name":"exports bad_posture_photo_rounds_20260527_161007.csv","f":[-0.60288,0.110552,-0.283967,-0.12648,-0.979528,-0.213699,9.040065,16.877893,4.532392,0.050953,0.02515,0.090114],"score":-0.65543245},{"label":"bad","name":"bad_posture_nano33ble_20260528_195434__round_1","round_id":"1","source":"nano","file_name":"bad_posture_nano33ble_20260528_195434.csv","f":[0.970614,1.650495,1.854653,-0.192325,0.919263,-0.394356,1.055539,1.502272,2.331221,0.050737,0.012076,0.016866],"score":1.87773284}];
+const LDA_COEF = [-1.87325666,-2.38811649,-0.65759473,-0.61546266,5.75593988,1.12327367,-0.51008454,0.28538077,0.95927989,-1.24977159,0.97460629,-1.33514541];
+const LDA_INTERCEPT = -0.0;
+const K_OPTIONS = [1,2,3,4,5];
+const DEFAULT_K = 3;
+
+document.getElementById('ng').textContent = TRAINING.filter(s => s.label === 'good').length;
+document.getElementById('nb').textContent = TRAINING.filter(s => s.label === 'bad').length;
+
+function buildManualGrid(){
+  const grid = document.getElementById('manual-grid');
+  FEATURE_NAMES.forEach((name, idx) => {
+    const group = document.createElement('div');
+    group.className = 'inp-group';
+    group.innerHTML = `<label>${FEATURE_LABELS[idx]}</label><input type="number" id="f${idx}" step="0.0001" value="0">`;
+    grid.appendChild(group);
+  });
+}
+
+function buildKSelect(){
+  const select = document.getElementById('ksel');
+  K_OPTIONS.forEach(value => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value;
+    if(value === DEFAULT_K){ option.selected = true; }
+    select.appendChild(option);
+  });
+}
+
+function mean(values){ return values.length ? values.reduce((a,b)=>a+b,0)/values.length : 0; }
+function std(values){
+  if(!values.length) return 0;
+  const m = mean(values);
+  return Math.sqrt(values.reduce((sum,v)=>sum+(v-m)*(v-m),0)/values.length);
+}
+function znorm(features){ return features.map((v,i)=>(v-FEAT_MEANS[i])/FEAT_STDS[i]); }
+function ldaScore(features){
+  const z = znorm(features);
+  let score = LDA_INTERCEPT;
+  z.forEach((value, idx) => { score += value * LDA_COEF[idx]; });
+  return score;
+}
+
+function knn(features, k){
+  const score = ldaScore(features);
+  const ranked = TRAINING.map(sample => ({...sample, dist: Math.abs(score - sample.score)}))
+    .sort((a,b)=>a.dist-b.dist);
+  const topK = ranked.slice(0,k);
+  const votes = {good:0,bad:0};
+  topK.forEach(sample => votes[sample.label]++);
+  const label = votes.good >= votes.bad ? 'good' : 'bad';
+  return {label, confidence: Math.max(votes.good, votes.bad) / k, votes, neighbors: topK, score};
+}
+
+function parseCSV(text){
+  const lines = text.trim().split(/\r?\n/).filter(Boolean);
+  if(lines.length < 2) return {error:'CSV has no data rows'};
+  const header = lines[0].split(',').map(h=>h.trim());
+  const idx = SENSOR_COLS.map(col=>header.indexOf(col));
+  const missing = SENSOR_COLS.filter((_,i)=>idx[i]===-1);
+  if(missing.length) return {error:'Missing columns: ' + missing.join(', ')};
+
+  const series = SENSOR_COLS.map(()=>[]);
+  let count = 0;
+  for(let i=1;i<lines.length;i++){
+    const parts = lines[i].split(',');
+    const values = idx.map(colIdx=>parseFloat((parts[colIdx] || '').trim()));
+    if(values.some(Number.isNaN)) continue;
+    values.forEach((value, j)=>series[j].push(value));
+    count++;
+  }
+  if(!count) return {error:'No valid rows with the 6 required IMU columns'};
+
+  const features = [];
+  series.forEach(values=>features.push(mean(values)));
+  series.forEach(values=>features.push(std(values)));
+  return {features, count};
+}
+
+function drawProjection(queryScore, neighbors){
+  const canvas = document.getElementById('plot');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  const pad = {l:50,r:40,t:30,b:45};
+  ctx.clearRect(0,0,W,H);
+
+  const allScores = TRAINING.map(sample => sample.score).concat([queryScore]);
+  const minScore = Math.min(...allScores);
+  const maxScore = Math.max(...allScores);
+  const x = score => pad.l + ((score - minScore) / (maxScore - minScore || 1)) * (W - pad.l - pad.r);
+  const yGood = H * 0.34;
+  const yBad = H * 0.68;
+
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(pad.l, yGood);
+  ctx.lineTo(W-pad.r, yGood);
+  ctx.moveTo(pad.l, yBad);
+  ctx.lineTo(W-pad.r, yBad);
+  ctx.stroke();
+
+  ctx.fillStyle = '#94a3b8';
+  ctx.font = '12px sans-serif';
+  ctx.fillText('good lane', 10, yGood+4);
+  ctx.fillText('bad lane', 14, yBad+4);
+
+  TRAINING.forEach(sample => {
+    ctx.fillStyle = sample.label === 'good' ? '#22c55e' : '#ef4444';
+    ctx.beginPath();
+    ctx.arc(x(sample.score), sample.label === 'good' ? yGood : yBad, 5, 0, Math.PI*2);
+    ctx.fill();
+  });
+
+  neighbors.forEach(sample => {
+    const px = x(sample.score);
+    const py = sample.label === 'good' ? yGood : yBad;
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(px, py, 9, 0, Math.PI*2);
+    ctx.stroke();
+  });
+
+  ctx.fillStyle = '#facc15';
+  ctx.beginPath();
+  ctx.moveTo(x(queryScore), yGood-28);
+  ctx.lineTo(x(queryScore)-11, yGood-10);
+  ctx.lineTo(x(queryScore)+11, yGood-10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillText('Query', x(queryScore)-14, yGood-35);
+}
+
+function renderResult(features, sourceLabel, expectedLabel=''){
+  const k = Number(document.getElementById('ksel').value);
+  const result = knn(features, k);
+  const isGood = result.label === 'good';
+  const banner = document.getElementById('banner');
+  banner.className = `result-banner ${result.label}`;
+  document.getElementById('rlabel').className = `result-label ${result.label}`;
+  document.getElementById('rlabel').textContent = result.label.toUpperCase();
+
+  const expectedText = expectedLabel ? ` | expected ${expectedLabel}` : '';
+  document.getElementById('rsub').textContent =
+    `${sourceLabel} | confidence ${(result.confidence*100).toFixed(1)}% | LDA score ${result.score.toFixed(4)}${expectedText}`;
+
+  document.getElementById('votes').innerHTML = `
+    <div class="vote-row"><div class="vote-name">Good votes</div><div class="vote-track"><div class="vote-fill" style="width:${100*result.votes.good/k}%;background:#22c55e"></div></div><div class="vote-pct">${result.votes.good}/${k}</div></div>
+    <div class="vote-row"><div class="vote-name">Bad votes</div><div class="vote-track"><div class="vote-fill" style="width:${100*result.votes.bad/k}%;background:#ef4444"></div></div><div class="vote-pct">${result.votes.bad}/${k}</div></div>
+  `;
+
+  const tbody = document.getElementById('ftbl');
+  tbody.innerHTML = '';
+  FEATURE_NAMES.forEach((name, idx) => {
+    const inputVal = features[idx];
+    const goodVal = GOOD_AVG[idx];
+    const badVal = BAD_AVG[idx];
+    const closer = Math.abs(inputVal - goodVal) <= Math.abs(inputVal - badVal) ? 'good' : 'bad';
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${FEATURE_LABELS[idx]}</td>
+      <td>${inputVal.toFixed(4)}</td>
+      <td>${goodVal.toFixed(4)}</td>
+      <td>${badVal.toFixed(4)}</td>
+      <td><span class="badge ${closer}">${closer}</span></td>
+    `;
+    tbody.appendChild(tr);
+  });
+
+  const ntbl = document.getElementById('ntbl');
+  ntbl.innerHTML = '';
+  result.neighbors.forEach((sample, idx) => {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td>${idx+1}</td>
+      <td><span class="badge ${sample.label}">${sample.label}</span></td>
+      <td><span class="badge ${sample.source}">${sample.source}</span></td>
+      <td>${sample.dist.toFixed(4)}</td>
+      <td>${sample.score.toFixed(4)}</td>
+      <td>${sample.round_id}</td>
+    `;
+    ntbl.appendChild(tr);
+  });
+  document.getElementById('kdisp').textContent = k;
+  document.getElementById('res').classList.remove('hidden');
+  drawProjection(result.score, result.neighbors);
+}
+
+function classifyManual(){
+  const features = FEATURE_NAMES.map((_, idx) => Number(document.getElementById(`f${idx}`).value));
+  if(features.some(value => Number.isNaN(value))){
+    alert('Please fill in all feature values.');
+    return;
+  }
+  renderResult(features, 'manual feature vector');
+}
+
+function handleFile(file){
+  if(!file) return;
+  const reader = new FileReader();
+  reader.onload = e => {
+    const parsed = parseCSV(e.target.result);
+    if(parsed.error){ alert('CSV error: ' + parsed.error); return; }
+    renderResult(parsed.features, `${file.name} (${parsed.count} valid rows)`);
+  };
+  reader.readAsText(file);
+}
+
+function buildTestButtons(){
+  const container = document.getElementById('test-btns');
+  const summary = document.getElementById('test-summary');
+  TEST_SAMPLES.forEach(sample => {
+    const btn = document.createElement('button');
+    btn.className = 'btn btn-sm';
+    btn.style.width = 'auto';
+    btn.style.marginTop = '0';
+    btn.style.background = sample.label === 'good' ? '#166534' : '#991b1b';
+    btn.textContent = `${sample.label} | ${sample.source} | r${sample.round_id}`;
+    btn.onclick = () => {
+      renderResult(sample.f, `${sample.file_name}`, sample.label);
+      summary.textContent = `${sample.name} projected from the embedded training set.`;
+    };
+    container.appendChild(btn);
+  });
+}
+
+buildManualGrid();
+buildKSelect();
+buildTestButtons();
+
+const dz = document.getElementById('dz');
+const fi = document.getElementById('fi');
+fi.onchange = e => handleFile(e.target.files[0]);
+dz.ondragover = e => { e.preventDefault(); dz.classList.add('drag'); };
+dz.ondragleave = () => dz.classList.remove('drag');
+dz.ondrop = e => { e.preventDefault(); dz.classList.remove('drag'); handleFile(e.dataTransfer.files[0]); };
+</script>
+</body>
+</html>

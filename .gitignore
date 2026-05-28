@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.pyo
+*.db
+.DS_Store
+*.db-shm
+*.db-wal
+knn/3_knn_lda_classifier_web_reportUpda/__pycache__/
+knn/3_knn_lda_classifier_web_reportUpda/fulldata_analysis_output/
+BLE_module/
+app_main.py
