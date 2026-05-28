@@ -51,10 +51,10 @@ Everything lives in `uno_q_ble_receiver.py`. Key sections:
 `init_db` creates `sensor_readings` and `anomalies` tables. `store_packet(db_path, packet)` normalizes, detects anomalies, and writes both tables atomically.
 
 ### Packet pipeline
-`parse_packet(data)` decodes UTF-8 JSON from the BLE characteristic. `normalize_packet(packet)` maps field names (`pr`→`prox`, `lc`→`light`, etc.) and computes `gyro_mag`, `accel_mag`. `detect_anomalies` runs threshold checks and returns `(severity, metric, message, feedback)` tuples.
+`parse_packets(data)` decodes UTF-8 JSON from the BLE characteristic. It accepts a single JSON object, a JSON array, or newline-delimited JSON objects. `normalize_packet(packet)` maps field names (`pr`→`prox`, `lc`→`light`, etc.) and computes `gyro_mag`, `accel_mag`. `detect_anomalies` runs threshold checks and returns `(severity, metric, message, feedback)` tuples.
 
 ### Payload fields (HARU-NANO)
-`s`, `t`, `ax`, `ay`, `az` (accel g), `gx`, `gy`, `gz` (gyro °/s), `pr` (proximity 0–255, lower=closer), `lc` (ambient raw), `ex` (lux estimate), `ls` (light status: `too_dark`/`dim`/`good`/`bright`/`glare_risk`), `r`, `g`, `b` (RGB)
+`s`, `t`, `ax`, `ay`, `az` (accel g), `gx`, `gy`, `gz` (gyro °/s), `pr` (proximity 0–255, lower=closer), `lc` (ambient raw), `ex` (lux estimate), `ls` (light status: `too_dark`/`dim`/`good`/`bright`/`glare_risk`)
 
 ### HTTP server
 `UnoQDashboardHandler` (subclasses `BaseHTTPRequestHandler`) serves:

@@ -6,7 +6,8 @@ import sqlite3
 import threading
 import time
 import webbrowser
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from math import sqrt
 from pathlib import Path
@@ -28,12 +29,91 @@ APP_DIR = Path(__file__).resolve().parent
 MASCOT_ASSET_PATH = APP_DIR / "assets" / "mascot.gif"
 HARU_IDLE_PATH  = APP_DIR / "assets" / "haru_idle.gif"
 HARU_ANGRY_PATH = APP_DIR / "assets" / "haru_angry.gif"
+HARU_HAPPY_PATH = APP_DIR / "assets" / "huru_happy.gif"   # filename is "huru" not "haru"
 
 # BLE button state — shared between asyncio loop and HTTP handler threads
 _ble = {"status": "idle", "device": "", "address": "", "error": ""}
 _ble_lock = threading.Lock()
 _ble_task = None   # asyncio.Task
 _event_loop = None
+
+# ---- EEG blink detector (server-side, sample-to-sample change) -----------
+# A blink causes a fast deflection in the raw EEG signal; we threshold on
+# |v[n] - v[n-1]| and require BLINK_BURST_N consecutive big jumps before
+# counting one. BLINK_REFRAC_SAMPLES gate between counted blinks. Tune via
+# env vars without redeploying.
+import os as _os
+BLINK_THRESHOLD      = int(_os.environ.get("BLINK_THRESHOLD", "500"))
+BLINK_BURST_N        = int(_os.environ.get("BLINK_BURST_N", "3"))
+BLINK_REFRAC_SAMPLES = int(_os.environ.get("BLINK_REFRAC_SAMPLES", "150"))
+BLINK_WINDOW_MS      = int(_os.environ.get("BLINK_WINDOW_MS", "60000"))
+
+_blink_lock = threading.Lock()
+_blink_state = {
+    "window_start_ts":     None,
+    "blinks_in_window":    0,
+    "consec":              0,
+    "armed":               True,
+    "samples_since_blink": 10**9,
+    "prev_v":              None,
+}
+
+def _extract_raw_samples(payload_hex):
+    """Pull 0x80 RAW_WAVE values out of one ThinkGear payload (hex string)."""
+    try:
+        b = bytes.fromhex(payload_hex)
+    except ValueError:
+        return []
+    out, i, n = [], 0, len(b)
+    while i < n:
+        code = b[i]; i += 1
+        if code >= 0x80:
+            if i >= n: break
+            vlen = b[i]; i += 1
+            if i + vlen > n: break
+            if code == 0x80 and vlen == 2:
+                out.append(int.from_bytes(b[i:i + 2], "big", signed=True))
+            i += vlen
+        else:
+            i += 1   # single-byte value follows the code
+    return out
+
+def _process_chunk_for_blinks(client_ts, packets):
+    """Update detector state with this chunk's raw samples. Returns
+    (bpm, window_ts) when a window completes, else (None, None)."""
+    with _blink_lock:
+        s = _blink_state
+        if s["window_start_ts"] is None:
+            s["window_start_ts"] = client_ts
+        prev = s["prev_v"]
+        for p in packets:
+            hex_s = p.get("hex") if isinstance(p, dict) else None
+            if not hex_s: continue
+            for v in _extract_raw_samples(hex_s):
+                s["samples_since_blink"] += 1
+                if prev is None:
+                    prev = v; continue
+                diff = abs(v - prev)
+                prev = v
+                if diff >= BLINK_THRESHOLD:
+                    s["consec"] += 1
+                    if (s["armed"]
+                            and s["consec"] >= BLINK_BURST_N
+                            and s["samples_since_blink"] >= BLINK_REFRAC_SAMPLES):
+                        s["blinks_in_window"]    += 1
+                        s["samples_since_blink"]  = 0
+                        s["armed"]                = False
+                else:
+                    s["consec"] = 0
+                    s["armed"]  = True
+        s["prev_v"] = prev
+        if client_ts - s["window_start_ts"] >= BLINK_WINDOW_MS:
+            bpm        = s["blinks_in_window"]
+            window_ts  = s["window_start_ts"]
+            s["window_start_ts"]  = client_ts
+            s["blinks_in_window"] = 0
+            return bpm, window_ts
+        return None, None
 
 
 DB_SCHEMA = """
@@ -59,6 +139,30 @@ CREATE INDEX IF NOT EXISTS idx_sensor_readings_captured_at
     ON sensor_readings (captured_at);
 CREATE INDEX IF NOT EXISTS idx_anomalies_captured_at
     ON anomalies (captured_at);
+
+-- EEG: per-minute blink counts derived by the server from streamed raw chunks.
+CREATE TABLE IF NOT EXISTS blinks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,          -- client ts at window start (epoch ms)
+    bpm INTEGER NOT NULL,         -- blinks counted in that 60s window
+    received_at INTEGER NOT NULL  -- server wall clock (epoch ms)
+);
+
+-- EEG: streamed raw payload buckets from the Mac browser (eeg/webserial.html).
+-- packets_json is the original JSON array of {t_ms, codes, hex} packets,
+-- stored as a single BLOB for cheap inserts and whole-chunk replay.
+CREATE TABLE IF NOT EXISTS eeg_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts INTEGER NOT NULL,
+    bucket_start_ms INTEGER NOT NULL,
+    bucket_end_ms INTEGER NOT NULL,
+    packet_count INTEGER NOT NULL,
+    byte_size INTEGER NOT NULL,
+    packets_json BLOB NOT NULL,
+    received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eeg_chunks_ts ON eeg_chunks (ts);
+CREATE INDEX IF NOT EXISTS idx_blinks_ts     ON blinks (ts);
 """
 
 
@@ -116,6 +220,9 @@ DASHBOARD_HTML = r"""<!doctype html>
     .mascot-panel--break { border-color: var(--amber) !important; box-shadow: 3px 3px 0 var(--amber) !important; }
     .speech--break { border-color: var(--amber) !important; background: #fffbf0 !important; }
     .speech--break strong { color: var(--amber); }
+    .mascot-panel--happy { border-color: var(--green) !important; box-shadow: 3px 3px 0 var(--green) !important; }
+    .speech--happy { border-color: var(--green) !important; background: #f1faf4 !important; }
+    .speech--happy strong { color: var(--green); }
 
     /* Break popup overlay */
     .break-overlay { display: none; position: fixed; inset: 0; background: rgba(17,24,19,0.55); z-index: 999; align-items: center; justify-content: center; }
@@ -161,6 +268,12 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     /* EEG */
     .eeg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .daily-kpi { display: inline-flex; align-items: baseline; gap: 6px; }
+    .daily-kpi strong { font-family: ui-monospace, Menlo, monospace; font-size: 1.8rem; font-weight: 700; color: var(--ink); line-height: 1; }
+    .daily-kpi em { font-style: normal; font-family: ui-monospace, Menlo, monospace; font-size: 0.7rem; text-transform: uppercase; color: var(--muted); letter-spacing: 0.04em; }
+    .daily-kpi.good strong { color: var(--green); }
+    .daily-kpi.warn strong { color: var(--amber); }
+    .daily-kpi.bad  strong { color: var(--red); }
     .eeg-card { border: 1px solid var(--ink); background: var(--paper); overflow: hidden; }
     .eeg-card span { display: block; font-family: ui-monospace, Menlo, monospace; font-size: 0.68rem; text-transform: uppercase; color: var(--muted); padding: 5px 8px 3px; }
     .eeg-card canvas { width: 100%; height: 72px; display: block; }
@@ -259,15 +372,11 @@ DASHBOARD_HTML = r"""<!doctype html>
           <button class="btn btn-secondary" id="btn-disconnect" onclick="bleStop()" disabled>Disconnect</button>
         </div>
       </div>
-      <div class="conn-card conn-card--disabled">
+      <div class="conn-card" id="eeg-conn-card">
         <div class="conn-info">
-          <span class="conn-dot"></span>
+          <span class="conn-dot" id="eeg-conn-dot"></span>
           <span class="conn-label">EEG</span>
-          <span class="conn-status">—</span>
-        </div>
-        <div class="conn-actions">
-          <button class="btn btn-primary" disabled>Connect EEG</button>
-          <span class="badge">Coming Soon</span>
+          <span class="conn-status" id="eeg-conn-status">awaiting stream</span>
         </div>
       </div>
     </section>
@@ -332,19 +441,78 @@ DASHBOARD_HTML = r"""<!doctype html>
       </div>
     </section>
 
-    <!-- EEG Placeholder -->
+    <!-- Daily Log -->
+    <section class="section-block" style="padding:10px 14px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span style="font-family:ui-monospace,Menlo,monospace;font-size:0.7rem;
+                     text-transform:uppercase;color:var(--muted);letter-spacing:0.06em">Daily</span>
+        <button onclick="_dailyShift(-1)" style="padding:2px 8px;border:1px solid var(--line);
+                border-radius:3px;background:transparent;cursor:pointer;font-size:0.7rem">◀</button>
+        <input type="date" id="daily-date" style="font-family:ui-monospace,Menlo,monospace;
+               font-size:0.78rem;padding:2px 6px;border:1px solid var(--line);
+               border-radius:3px;background:var(--paper);color:var(--ink)">
+        <button onclick="_dailyShift(1)" style="padding:2px 8px;border:1px solid var(--line);
+                border-radius:3px;background:transparent;cursor:pointer;font-size:0.7rem">▶</button>
+        <span class="grow" style="flex:1"></span>
+        <div id="daily-stats-row" style="display:flex;gap:22px;align-items:baseline;flex-wrap:wrap">
+          <div class="daily-kpi"><strong id="kpi-blinks">0</strong><em>blinks</em></div>
+          <div class="daily-kpi"><strong id="kpi-healthy">0</strong><em>healthy min</em></div>
+          <div class="daily-kpi"><strong id="kpi-eeg-min">0</strong><em>EEG min</em></div>
+          <div class="daily-kpi"><strong id="kpi-anom">0</strong><em>anomalies</em></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- EEG / Blink Activity -->
     <section class="section-block">
-      <div class="section-head">
-        <h2 style="margin:0">EEG Streams</h2>
-        <span class="badge">Coming Soon</span>
+      <div class="section-head" style="gap:12px;flex-wrap:wrap">
+        <h2 style="margin:0">EEG · Eye Activity</h2>
+        <button id="eeg-pause-btn" onclick="_toggleEegPause()"
+                style="padding:5px 12px;border:1.5px solid var(--green);border-radius:4px;
+                       background:transparent;color:var(--green);cursor:pointer;
+                       font-family:ui-monospace,Menlo,monospace;font-size:0.72rem;
+                       text-transform:uppercase">⏸ Pause</button>
       </div>
       <div class="eeg-grid">
-        <div class="eeg-card"><span>Raw EEG</span><canvas id="eeg-raw" width="600" height="110"></canvas></div>
-        <div class="eeg-card"><span>Gamma (γ &gt;30 Hz)</span><canvas id="eeg-gamma" width="600" height="110"></canvas></div>
-        <div class="eeg-card"><span>Beta (β 13–30 Hz)</span><canvas id="eeg-beta" width="600" height="110"></canvas></div>
-        <div class="eeg-card"><span>Alpha (α 8–13 Hz)</span><canvas id="eeg-alpha" width="600" height="110"></canvas></div>
-        <div class="eeg-card"><span>Theta (θ 4–8 Hz)</span><canvas id="eeg-theta" width="600" height="110"></canvas></div>
-        <div class="eeg-card"><span>Delta (δ 0.5–4 Hz)</span><canvas id="eeg-delta" width="600" height="110"></canvas></div>
+        <div class="eeg-card" style="grid-column: span 2;">
+          <span>Blinks · last minute</span>
+          <div style="display:flex;align-items:baseline;gap:14px;margin-top:6px">
+            <div id="blink-bpm" style="font-size:48px;font-weight:700;line-height:1;color:#7df0c2">—</div>
+            <div id="blink-bpm-tag" style="font-size:13px;color:#9aa6b2">no data yet</div>
+          </div>
+          <div style="font-size:12px;color:#9aa6b2;margin-top:6px">
+            avg <span id="blink-bpm-avg">—</span> · in-flight <span id="blink-in-flight">0</span>
+          </div>
+        </div>
+        <div class="eeg-card" style="grid-column: span 4;">
+          <span>Recent blink history (newer →)</span>
+          <canvas id="blink-history" width="800" height="110"
+                  style="width:100%;height:110px;display:block;margin-top:6px"></canvas>
+        </div>
+        <div class="eeg-card" style="grid-column: span 2;">
+          <span>Raw EEG</span>
+          <canvas id="band-canvas-raw"   width="600" height="72"></canvas>
+        </div>
+        <div class="eeg-card" style="grid-column: span 2;">
+          <span>Gamma · Γ &nbsp; 30–80 Hz</span>
+          <canvas id="band-canvas-gamma" width="600" height="72"></canvas>
+        </div>
+        <div class="eeg-card" style="grid-column: span 2;">
+          <span>Beta · β &nbsp; 13–30 Hz</span>
+          <canvas id="band-canvas-beta"  width="600" height="72"></canvas>
+        </div>
+        <div class="eeg-card" style="grid-column: span 2;">
+          <span>Alpha · α &nbsp; 8–12 Hz</span>
+          <canvas id="band-canvas-alpha" width="600" height="72"></canvas>
+        </div>
+        <div class="eeg-card" style="grid-column: span 2;">
+          <span>Theta · θ &nbsp; 4–7 Hz</span>
+          <canvas id="band-canvas-theta" width="600" height="72"></canvas>
+        </div>
+        <div class="eeg-card" style="grid-column: span 2;">
+          <span>Delta · δ &nbsp; 0.5–3 Hz</span>
+          <canvas id="band-canvas-delta" width="600" height="72"></canvas>
+        </div>
       </div>
     </section>
 
@@ -418,7 +586,79 @@ DASHBOARD_HTML = r"""<!doctype html>
 
   <script>
     const fmt = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const state = { readings: [], anomalies: [] };
+    const state = { readings: [], anomalies: [], blinks: [], eegStats: null, eegRaw: null, daily: null };
+
+    // ---- Daily Log -------------------------------------------------------
+    function _todayIso(){ return new Date().toISOString().slice(0,10); }
+    let _dailyDate = _todayIso();
+    function _setDailyDate(iso){
+      _dailyDate = iso;
+      const el = document.getElementById("daily-date");
+      if(el) el.value = iso;
+      const badge = document.getElementById("daily-badge");
+      if(badge) badge.textContent = (iso === _todayIso()) ? "today" : iso;
+      fetchDailySummary();
+    }
+    function _dailyShift(deltaDays){
+      const d = new Date(_dailyDate + "T00:00:00Z");
+      d.setUTCDate(d.getUTCDate() + deltaDays);
+      _setDailyDate(d.toISOString().slice(0,10));
+    }
+    async function fetchDailySummary(){
+      try{
+        const r = await fetch("/api/summary?date=" + encodeURIComponent(_dailyDate));
+        state.daily = await r.json();
+        renderDailyLog();
+      } catch(e){}
+    }
+    function _fmtSecondsAsMinHr(seconds){
+      if(!seconds) return "0 min";
+      const m = Math.round(seconds / 60);
+      if(m < 60) return `${m} min`;
+      return `${Math.floor(m/60)}h ${m%60}m`;
+    }
+    function renderDailyLog(){
+      const d = state.daily; if(!d) return;
+      // All four KPIs are counts. Empty days display "0" -- never "—" or NaN.
+      const setKpi = (id, count, cls, tip) => {
+        const el = document.getElementById(id);
+        if(!el) return;
+        el.parentElement.className = "daily-kpi " + (cls || "");
+        el.parentElement.title = tip || "";
+        el.textContent = (count == null) ? "0" : Number(count).toLocaleString();
+      };
+      const b = d.blinks    || {};
+      const e = d.eeg       || {};
+      const a = d.anomalies || {};
+      const sev = a.by_severity || {};
+
+      // 1. Total blinks (sum of bpm over the day)
+      setKpi("kpi-blinks", b.total_blinks, b.total_blinks > 0 ? "good" : "",
+             b.avg != null ? `avg ${b.avg}/min · range ${b.min}-${b.max}` : "no blinks recorded");
+
+      // 2. Healthy minutes (windows in 8-25 band)
+      setKpi("kpi-healthy", b.healthy_min, b.healthy_min > 0 ? "good" : "",
+             `${b.windows_total||0} min recorded · low ${b.low_min||0} · high ${b.high_min||0}`);
+
+      // 3. EEG capture minutes (chunks × 2 s -> minutes)
+      const eegMin = Math.round((e.seconds_captured || 0) / 60);
+      setKpi("kpi-eeg-min", eegMin, eegMin > 0 ? "good" : "",
+             `${(e.chunks||0).toLocaleString()} chunks · ${e.mb||0} MB`);
+
+      // 4. Anomalies (total count, colour-coded by worst severity)
+      const anomCls = sev.critical ? "bad" : sev.warning ? "warn" : (a.total > 0 ? "" : "good");
+      setKpi("kpi-anom", a.total, anomCls,
+             `${sev.critical||0} critical · ${sev.warning||0} warning · ${sev.info||0} info`);
+    }
+
+    // wire date picker + initialise today
+    document.addEventListener("DOMContentLoaded", () => {
+      const dateEl = document.getElementById("daily-date");
+      if(dateEl){
+        dateEl.value = _dailyDate;
+        dateEl.addEventListener("change", e => _setDailyDate(e.target.value));
+      }
+    });
 
     function value(v) { return v === null || v === undefined ? "--" : `${Number(v).toFixed(Number.isInteger(Number(v)) ? 0 : 1)}`; }
 
@@ -461,10 +701,16 @@ DASHBOARD_HTML = r"""<!doctype html>
     const _CLOSE_REACT_MS  = 20000;
     let _proxCloseStart = null;
     let _proxReacted    = false;
+    let _lightGlareActive = false;
     const _tooCloseLines = [
       { title: "Hey! You're too close!", body: "Step back from the screen. Your eyes need at least arm's length distance." },
       { title: "Back up a little!", body: "You've been too close for a while. Give your eyes some breathing room." },
       { title: "Screen distance warning!", body: "Move back — staying this close strains your eyes over time." },
+    ];
+    const _glareLines = [
+      { title: "Glare risk detected.", body: "The light sensor is seeing harsh brightness. Reduce glare or change the screen angle." },
+      { title: "Too much glare.", body: "Bright light can strain your eyes. Move the light source or dim the display." },
+      { title: "Lighting check.", body: "This looks like glare risk. Soften the light before continuing." },
     ];
 
     function updateLuxBadge(ls) {
@@ -476,8 +722,20 @@ DASHBOARD_HTML = r"""<!doctype html>
       icon.textContent  = cfg.icon;
       label.textContent = cfg.label;
       icon.style.filter = ls === "glare_risk" ? "drop-shadow(0 0 4px #a83232)" : "";
-      if (ls === "glare_risk" && !_mascotOverride) _setHaruMood("angry");
-      else if (ls !== "glare_risk" && !_mascotOverride) _setHaruMood("idle");
+      if (ls === "glare_risk") {
+        if (!_lightGlareActive && (!_mascotOverride || _mascotOverride._source === "glare")) {
+          _lightGlareActive = true;
+          _haruGlareRisk();
+        }
+      } else {
+        _lightGlareActive = false;
+        if (_mascotOverride && _mascotOverride._source === "glare") {
+          _mascotOverride = null;
+          _setHaruMood("idle");
+        } else if (!_mascotOverride) {
+          _setHaruMood("idle");
+        }
+      }
     }
 
     function updateProxBadge(pr) {
@@ -520,6 +778,13 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById("prox-overlay").classList.add("show");
     }
 
+    function _haruGlareRisk() {
+      const line = _glareLines[Math.floor(Math.random() * _glareLines.length)];
+      _mascotOverride = { ...line, mode: "glare", _source: "glare" };
+      _setHaruMood("angry");
+      _renderMascotOverride();
+    }
+
     function _dismissProxOverlay() {
       document.getElementById("prox-overlay").classList.remove("show");
     }
@@ -531,18 +796,19 @@ DASHBOARD_HTML = r"""<!doctype html>
     function _setHaruMood(mood) {
       const img = document.getElementById("haru-img");
       if (!img) return;
-      const src = mood === "angry" ? "/assets/haru_angry.gif" : "/assets/haru_idle.gif";
+      const src = mood === "angry" ? "/assets/haru_angry.gif"
+                : mood === "happy" ? "/assets/haru_happy.gif"
+                : "/assets/haru_idle.gif";
       if (!img.src.endsWith(src)) img.src = src;
     }
 
     function _haruBreak() {
       const line = _breakLines[Math.floor(Math.random() * _breakLines.length)];
-      _mascotOverride = { ...line, mode: "break" };
+      _mascotOverride = { ...line, mode: "break", _source: "timer" };
       // show popup
       document.getElementById("popup-title").textContent = line.title;
       document.getElementById("popup-body").textContent = line.body;
       document.getElementById("break-overlay").classList.add("show");
-      // update mascot panel + speech
       _setHaruMood("angry");
       document.getElementById("mascot-panel").classList.add("mascot-panel--break");
       document.getElementById("mascotSpeech").classList.add("speech--break");
@@ -551,14 +817,72 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     function _haruWork() {
       const line = _workLines[Math.floor(Math.random() * _workLines.length)];
-      _mascotOverride = { ...line, mode: "work" };
+      _mascotOverride = { ...line, mode: "work", _source: "timer" };
       _setHaruMood("idle");
       _dismissOverlay();
       document.getElementById("mascot-panel").classList.remove("mascot-panel--break");
       document.getElementById("mascotSpeech").classList.remove("speech--break");
       _renderMascotOverride();
-      setTimeout(() => { _mascotOverride = null; }, 12000);
+      setTimeout(() => {
+        if (_mascotOverride && _mascotOverride._source === "timer") {
+          _mascotOverride = null;
+        }
+      }, 12000);
     }
+
+    // ---- EEG blink feedback ----
+    // Healthy band 8-25 bpm. Rest-baseline literature puts spontaneous
+    // blink rate at ~15-20/min, but screen-focused users typically drop
+    // to 8-12/min during deep focus (Bentivoglio et al. 1997). <8 sustained
+    // is a dry-eye / strain risk; >25 sustained correlates with fatigue,
+    // cognitive overload, or arousal.
+    const _BLINK_HEALTHY_LO = 8;
+    const _BLINK_HEALTHY_HI = 25;
+    const _BLINK_FEEDBACK_MS = 10000; // how long Haru keeps blink feedback
+    const _complimentLines = [
+      { title: "Nice blinking!",        body: "Tear film is staying fresh. Eyes are well-lubricated." },
+      { title: "Steady rhythm.",        body: "Healthy pace for the kind of work you're doing." },
+      { title: "Eyes are comfy.",       body: "You're in the strain-free zone." },
+      { title: "Great pace.",           body: "Not staring, not over-blinking. Right in the pocket." },
+      { title: "Sustainable focus.",    body: "This is the rate that keeps eyes happy through a long session." },
+    ];
+    const _blinkLowLines = [
+      { title: "Blink rate is low.", body: "You may be staring. Blink slowly a few times to refresh your eyes." },
+      { title: "Eyes need moisture.", body: "Your blink pace dropped below the healthy range. Take a short eye reset." },
+    ];
+    const _blinkHighLines = [
+      { title: "Blinking too fast.", body: "Your blink pace is high. This can happen with fatigue or irritation." },
+      { title: "Blink rhythm changed.", body: "Your blink rate is outside the comfortable range for screen work." },
+    ];
+
+    function _haruBlinkFeedback(bpm, isHealthy) {
+      if (_mascotOverride && _mascotOverride.mode !== "blink") return;
+      const lines = isHealthy ? _complimentLines
+                  : bpm < _BLINK_HEALTHY_LO ? _blinkLowLines
+                  : _blinkHighLines;
+      const line = lines[Math.floor(Math.random() * lines.length)];
+      _mascotOverride = {
+        title: line.title,
+        body: line.body + ` (${bpm}/min)`,
+        mode: "blink",
+        _source: "blink",
+      };
+      _setHaruMood(isHealthy ? "happy" : "angry");
+      document.getElementById("mascot-panel").classList.toggle("mascot-panel--happy", isHealthy);
+      document.getElementById("mascotSpeech").classList.toggle("speech--happy", isHealthy);
+      _renderMascotOverride();
+      setTimeout(() => {
+        if (_mascotOverride && _mascotOverride.mode === "blink") {
+          _mascotOverride = null;
+          _setHaruMood("idle");
+          document.getElementById("mascot-panel").classList.remove("mascot-panel--happy");
+          document.getElementById("mascotSpeech").classList.remove("speech--happy");
+        }
+      }, _BLINK_FEEDBACK_MS);
+    }
+
+    // remember the newest blink-window ts we've seen so a fresh window can fire ONCE
+    let _lastSeenBlinkTs = 0;
 
     function _dismissOverlay() {
       document.getElementById("break-overlay").classList.remove("show");
@@ -571,8 +895,14 @@ DASHBOARD_HTML = r"""<!doctype html>
     function _renderMascotOverride() {
       if (!_mascotOverride) return;
       const { title, body, mode } = _mascotOverride;
+      const label = mode === "break"  ? "Break time!"
+                  : mode === "prox"   ? "Too close!"
+                  : mode === "glare"  ? "Glare risk!"
+                  : mode === "blink"  ? "Blink feedback"
+                  : mode === "posture" ? "Posture warning"
+                  : "Focus mode";
       document.getElementById("mascotSpeech").innerHTML =
-        '<span class="speech-label">' + (mode === "break" ? "Break time!" : mode === "prox" ? "Too close!" : "Focus mode") + "</span>" +
+        '<span class="speech-label">' + label + "</span>" +
         "<strong>" + title + "</strong>" +
         "<p>" + body + "</p>";
     }
@@ -606,14 +936,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     function renderMascot(latest, anomalies) {
       if (_mascotOverride) { _renderMascotOverride(); return; }
-      const event = anomalies[0];
-      const line = mascotLine(event, latest);
-      const severity = event ? event.severity : "idle";
-      _setHaruMood(severity === "critical" ? "angry" : "idle");
-      document.getElementById("mascotSpeech").innerHTML =
-        '<span class="speech-label">' + (severity === "idle" ? "Board companion" : event.metric + " / " + severity) + "</span>" +
-        "<strong>" + line.title + "</strong>" +
-        "<p>" + line.body + "</p>";
+      _setHaruMood("idle");
     }
 
     // ---- EEG placeholders ----
@@ -731,16 +1054,290 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     async function refresh() {
       try {
-        const [readings, anomalies] = await Promise.all([
+        // Always fetch HARU sensor data; EEG endpoints are gated by _eegPaused
+        const tasks = [
           fetch("/api/readings?limit=120").then(r => r.json()),
           fetch("/api/anomalies?limit=50").then(r => r.json()),
-        ]);
+        ];
+        if(!_eegPaused){
+          tasks.push(
+            fetch("/api/blinks?limit=30").then(r => r.json()).catch(() => []),
+            fetch("/api/eeg-stream/stats").then(r => r.json()).catch(() => null),
+            fetch("/api/eeg-stream?limit=1&decode=1").then(r => r.json()).catch(() => []),
+          );
+        }
+        const results = await Promise.all(tasks);
+        const [readings, anomalies] = results;
         state.readings = readings.reverse();
         state.anomalies = anomalies;
+        if(!_eegPaused){
+          const [, , blinks, eegStats, eegRaw] = results;
+          state.blinks   = blinks || [];
+          state.eegStats = eegStats;
+          state.eegRaw   = (eegRaw && eegRaw.length) ? eegRaw[0] : null;
+        }
         render();
+        if(!_eegPaused){ renderEegPanel(); renderRawEeg(); }
+        _syncEegStatusUi();
+        fetchDailySummary();   // refresh the day card too (cheap aggregates)
       } catch (error) {
         document.getElementById("status").textContent = `Error: ${error.message}`;
       }
+    }
+
+    // pause flag for EEG-related polling -- HARU NANO readings keep flowing
+    let _eegPaused = false;
+    function _toggleEegPause(){
+      _eegPaused = !_eegPaused;
+      const btn = document.getElementById("eeg-pause-btn");
+      if(_eegPaused){
+        btn.textContent = "▶ Resume";
+        btn.style.borderColor = "var(--amber)";
+        btn.style.color = "var(--amber)";
+      } else {
+        btn.textContent = "⏸ Pause";
+        btn.style.borderColor = "var(--green)";
+        btn.style.color = "var(--green)";
+      }
+      _syncEegStatusUi();
+    }
+
+    // Sync top conn-bar status from the polled stream stats.
+    function _syncEegStatusUi(){
+      const dot    = document.getElementById("eeg-conn-dot");
+      const status = document.getElementById("eeg-conn-status");
+      if(!dot || !status) return;
+      if(_eegPaused){
+        const s = state.eegStats;
+        status.textContent = s && s.chunks > 0
+          ? `paused · ${s.chunks} chunks (frozen)` : "paused";
+        dot.style.background = "#ad6200";
+        return;
+      }
+      const s = state.eegStats;
+      if(s && s.chunks > 0){
+        const age = s.last_ts ? Math.round((Date.now() - s.last_ts) / 1000) : null;
+        status.textContent = age !== null && age < 10
+          ? `streaming · ${s.chunks} chunks`
+          : `stale · ${s.chunks} chunks (${age}s ago)`;
+        dot.style.background = (age !== null && age < 10) ? "#1d6b4f" : "#ad6200";
+      } else {
+        status.textContent = "awaiting stream";
+        dot.style.background = "#9aa6b2";
+      }
+    }
+
+    // ---- Six-band waveform display (Raw + Γ β α θ δ via RBJ biquads) ----
+    // Ported from eeg/webserial.html: each band gets a one-biquad bandpass
+    // tuned to its (lo, hi) range (geometric-mean f0, Q = f0/(hi-lo)), driven
+    // sample-by-sample. State is persistent in BT mode (continuous live feed)
+    // and reset per polled chunk in DB mode (each chunk is its own short take).
+    const BAND_FS  = 512;          // assumed TGAM raw rate
+    const BAND_BUF = 1024;         // ~2s window per band
+    const BAND_DEFS = [
+      { key:"raw",   color:"#1d6b4f", lo:null,  hi:null  },   // unfiltered
+      { key:"gamma", color:"#a83232", lo:30,    hi:80    },
+      { key:"beta",  color:"#7d4ea3", lo:13,    hi:30    },
+      { key:"alpha", color:"#1d6b4f", lo:8,     hi:12    },
+      { key:"theta", color:"#22577a", lo:4,     hi:7     },
+      { key:"delta", color:"#0f5283", lo:0.5,   hi:3     },
+    ];
+
+    function _makeBandpass(Fs, lo, hi){
+      // RBJ cookbook bandpass (constant-skirt), DF-II-transposed
+      const f0=Math.sqrt(lo*hi);
+      const Q =f0/Math.max(0.0001,(hi-lo));
+      const w =2*Math.PI*f0/Fs, sw=Math.sin(w), cw=Math.cos(w);
+      const alpha=sw/(2*Q);
+      const a0=1+alpha;
+      const b0=alpha/a0, b2=-alpha/a0;
+      const a1=-2*cw/a0, a2=(1-alpha)/a0;
+      let z1=0, z2=0;
+      return function(x){
+        const y = b0*x + z1;
+        z1 = -a1*y + z2;            // b1 is 0
+        z2 = b2*x - a2*y;
+        return y;
+      };
+    }
+    const _bandState = {};
+    function _resetBands(){
+      for(const def of BAND_DEFS){
+        _bandState[def.key] = {
+          buf: new Float32Array(BAND_BUF),
+          idx: 0, count: 0,
+          filter: (def.lo==null) ? null : _makeBandpass(BAND_FS, def.lo, def.hi),
+        };
+      }
+    }
+    _resetBands();
+
+    function _feedSampleToBands(v){
+      for(const def of BAND_DEFS){
+        const s = _bandState[def.key];
+        const out = s.filter ? s.filter(v) : v;
+        s.buf[s.idx] = out;
+        s.idx = (s.idx + 1) % BAND_BUF;
+        if(s.count < BAND_BUF) s.count++;
+      }
+    }
+
+    let _lastProcessedChunkId = -1;
+    function _processDbChunkIfNew(chunk){
+      // Called from refresh() when a polled chunk lands. Each polled chunk is
+      // independent (we may be looking at archived data), so reset filters
+      // and feed this chunk's samples fresh. ~50-100 sample biquad transient
+      // settles inside the chunk; the trailing 900+ samples display cleanly.
+      if(!chunk || chunk.id === _lastProcessedChunkId) return;
+      _lastProcessedChunkId = chunk.id;
+      _resetBands();
+      for(const p of (chunk.packets || [])){
+        const xs = _extractRawSamples(p.hex);
+        for(let i=0;i<xs.length;i++) _feedSampleToBands(xs[i]);
+      }
+    }
+
+    function _renderOneBand(canvasId, color, buf, count, idx){
+      const canvas = document.getElementById(canvasId);
+      if(!canvas) return;
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      // zero line
+      ctx.strokeStyle = "#d9d1c3"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(0, H/2); ctx.lineTo(W, H/2); ctx.stroke();
+      if(count < 16){
+        ctx.fillStyle = "#9aa6b2"; ctx.font = "10px ui-monospace,Menlo,monospace";
+        ctx.fillText("waiting for samples…", 8, H/2 - 4);
+        return;
+      }
+      // unroll the ring chronologically (oldest -> newest)
+      // earliest sample is at (idx - count + BAND_BUF) % BAND_BUF
+      const start = (idx - count + BAND_BUF) % BAND_BUF;
+      let absMax = 1;
+      for(let k=0;k<count;k++){
+        const v = buf[(start + k) % BAND_BUF];
+        const a = Math.abs(v); if(a > absMax) absMax = a;
+      }
+      ctx.strokeStyle = color; ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      const step = W / Math.max(1, count - 1);
+      const yScale = (H/2 - 4) / absMax;
+      for(let k=0;k<count;k++){
+        const v = buf[(start + k) % BAND_BUF];
+        const x = k * step;
+        const y = H/2 - v * yScale;
+        if(k === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    function renderBands(){
+      for(const def of BAND_DEFS){
+        const s = _bandState[def.key];
+        _renderOneBand("band-canvas-" + def.key, def.color, s.buf, s.count, s.idx);
+      }
+    }
+
+    // entry point called from refresh() each tick
+    function renderRawEeg(){
+      _processDbChunkIfNew(state.eegRaw);
+      renderBands();
+    }
+    function _extractRawSamples(hex) {
+      // walk ThinkGear payload: codes >=0x80 carry [vlen][data], code 0x80 v=2 -> int16 BE
+      const out = [];
+      if (!hex || hex.length < 2) return out;
+      const bytes = new Uint8Array(hex.length / 2);
+      for (let i = 0, j = 0; i < hex.length; i += 2, j++) {
+        bytes[j] = parseInt(hex.substr(i, 2), 16);
+      }
+      let i = 0, n = bytes.length;
+      while (i < n) {
+        const code = bytes[i++];
+        if (code >= 0x80) {
+          if (i >= n) break;
+          const vlen = bytes[i++];
+          if (i + vlen > n) break;
+          if (code === 0x80 && vlen === 2) {
+            let v = (bytes[i] << 8) | bytes[i + 1];
+            if (v >= 32768) v -= 65536;
+            out.push(v);
+          }
+          i += vlen;
+        } else {
+          i++;   // 1-byte value follows
+        }
+      }
+      return out;
+    }
+
+    function renderEegPanel() {
+      const blinks = state.blinks || [];
+      const stats  = state.eegStats || null;
+      const bpmEl    = document.getElementById("blink-bpm");
+      const tagEl    = document.getElementById("blink-bpm-tag");
+      const avgEl    = document.getElementById("blink-bpm-avg");
+      const flightEl = document.getElementById("blink-in-flight");
+      // (eeg-badge + eeg-stats removed; pause button + top conn-bar carry that)
+
+      // newest entry is last in the array (the server returns newest-last)
+      const last = blinks.length ? blinks[blinks.length - 1] : null;
+      if (last) {
+        bpmEl.textContent = String(last.bpm);
+        const ageMs = Date.now() - last.ts;
+        const ageMin = ageMs / 60000;
+        tagEl.textContent = ageMin < 1 ? "just now"
+          : ageMin < 60 ? `${ageMin.toFixed(0)} min ago`
+          : `${(ageMin/60).toFixed(1)} h ago`;
+        const avg = blinks.reduce((s, r) => s + r.bpm, 0) / blinks.length;
+        avgEl.textContent = avg.toFixed(1);
+        // colour the headline number by health zone
+        bpmEl.style.color = (last.bpm >= _BLINK_HEALTHY_LO && last.bpm <= _BLINK_HEALTHY_HI)
+                          ? "#1d6b4f"       // green: healthy
+                          : last.bpm < _BLINK_HEALTHY_LO ? "#22577a"  // blue: low (strain)
+                                                        : "#ad6200"; // amber: high (fatigue)
+        // Brand-new blink window -> Haru speaks once for good or bad blink rates.
+        if (last.ts > _lastSeenBlinkTs) {
+          const healthy = last.bpm >= _BLINK_HEALTHY_LO && last.bpm <= _BLINK_HEALTHY_HI;
+          _haruBlinkFeedback(last.bpm, healthy);
+          _lastSeenBlinkTs = last.ts;
+        }
+      } else {
+        bpmEl.textContent = "—"; tagEl.textContent = "no data yet"; avgEl.textContent = "—";
+      }
+
+      if (stats) {
+        flightEl.textContent = String(stats.in_flight_blinks || 0);
+      }
+
+      // sparkline of last N bpm values
+      const canvas = document.getElementById("blink-history");
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d");
+      const W = canvas.width, H = canvas.height;
+      ctx.clearRect(0, 0, W, H);
+      if (!blinks.length) {
+        ctx.fillStyle = "#5b6675"; ctx.font = "12px ui-monospace,Menlo,monospace";
+        ctx.fillText("no committed windows yet", 10, H/2);
+        return;
+      }
+      const maxBpm = Math.max(20, ...blinks.map(r => r.bpm));
+      const bw = W / blinks.length;
+      blinks.forEach((r, i) => {
+        const h = (r.bpm / maxBpm) * (H - 22);
+        ctx.fillStyle = r.bpm > 25 ? "#f0a957"
+                      : r.bpm < 8  ? "#79c0ff"
+                      : "#7df0c2";
+        ctx.fillRect(i*bw + 2, H - h - 18, Math.max(2, bw - 3), h);
+        if (i === blinks.length - 1) {
+          ctx.fillStyle = "#cfd6df"; ctx.font = "11px ui-monospace,Menlo,monospace";
+          ctx.fillText(`${r.bpm}`, i*bw, H - h - 22);
+        }
+      });
+      // baseline label
+      ctx.fillStyle = "#5b6675"; ctx.font = "10px ui-monospace,Menlo,monospace";
+      ctx.fillText(`${blinks.length} windows · max ${maxBpm}/min`, 6, H - 4);
     }
 
     // ---- 20-20-20 Timer ----
@@ -851,8 +1448,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     const KNN_TRAINING      = [{"label":"good","score":-0.40871917},{"label":"good","score":-1.02897912},{"label":"good","score":0.51410716},{"label":"good","score":-0.59018523},{"label":"good","score":0.64546205},{"label":"good","score":0.54689648},{"label":"good","score":0.75644353},{"label":"good","score":0.81402046},{"label":"good","score":0.3940511},{"label":"good","score":0.57986996},{"label":"good","score":-0.07275831},{"label":"good","score":2.93714717},{"label":"good","score":1.31117591},{"label":"good","score":0.20482117},{"label":"good","score":0.85162164},{"label":"good","score":1.06329049},{"label":"good","score":-0.08992023},{"label":"good","score":0.21161314},{"label":"bad","score":-1.28419205},{"label":"bad","score":-0.65543245},{"label":"bad","score":-0.50208678},{"label":"bad","score":-0.31729667},{"label":"bad","score":0.07447916},{"label":"bad","score":0.04213719},{"label":"bad","score":0.92232913},{"label":"bad","score":0.05484811},{"label":"bad","score":-0.14847595},{"label":"bad","score":-1.26785255},{"label":"bad","score":-0.47566548},{"label":"bad","score":-0.70455243},{"label":"bad","score":-2.22143615},{"label":"bad","score":-1.39432454},{"label":"bad","score":-0.1219239},{"label":"bad","score":-0.43242394},{"label":"bad","score":-0.96426462},{"label":"bad","score":-0.09227485},{"label":"bad","score":-1.51986825},{"label":"bad","score":-2.51413427},{"label":"bad","score":-3.79683272},{"label":"bad","score":1.39755733},{"label":"bad","score":-1.52457797},{"label":"bad","score":-2.43427531},{"label":"bad","score":-1.98654466},{"label":"bad","score":-2.08980184},{"label":"bad","score":-2.84717977},{"label":"bad","score":0.67673866},{"label":"bad","score":0.06576603},{"label":"bad","score":0.02549819},{"label":"bad","score":-0.98622853},{"label":"bad","score":-0.77508776},{"label":"bad","score":-2.41624209},{"label":"bad","score":-1.52407454},{"label":"bad","score":-2.202385},{"label":"bad","score":-2.81846778},{"label":"bad","score":-2.19434011},{"label":"bad","score":-0.73732723},{"label":"bad","score":0.38315392},{"label":"bad","score":-0.62086205},{"label":"bad","score":-1.35321825},{"label":"bad","score":-2.51438649},{"label":"bad","score":-0.56739082},{"label":"bad","score":1.87773284},{"label":"bad","score":-4.47886295},{"label":"bad","score":-0.69086457},{"label":"bad","score":0.05425489},{"label":"bad","score":-0.55498998},{"label":"bad","score":-0.97957581},{"label":"bad","score":1.21445665},{"label":"bad","score":-0.92517227},{"label":"bad","score":-0.62016899},{"label":"bad","score":-0.50436383},{"label":"bad","score":-0.65798838},{"label":"bad","score":0.88770149},{"label":"bad","score":0.05416389},{"label":"bad","score":-2.41648075},{"label":"bad","score":-0.47156314},{"label":"bad","score":-2.13466046},{"label":"bad","score":0.55441641},{"label":"bad","score":-1.90296335},{"label":"bad","score":-0.81336651},{"label":"bad","score":-0.1373714},{"label":"bad","score":-0.58282767},{"label":"bad","score":-0.20361508},{"label":"bad","score":-0.14288833},{"label":"bad","score":-0.53451406},{"label":"bad","score":0.07261417},{"label":"bad","score":-1.53059352},{"label":"good","score":1.06281367},{"label":"good","score":1.63091901},{"label":"good","score":1.17340167},{"label":"good","score":0.75358981},{"label":"good","score":1.14779299},{"label":"good","score":1.15267171},{"label":"good","score":1.14452364},{"label":"good","score":1.36258929},{"label":"good","score":0.13542914},{"label":"good","score":1.53648541},{"label":"good","score":1.01034847},{"label":"good","score":1.52696718},{"label":"good","score":-0.21461151},{"label":"good","score":0.1332688},{"label":"good","score":0.16529903},{"label":"good","score":1.24182657},{"label":"good","score":1.82641411},{"label":"good","score":0.76885278},{"label":"good","score":2.04599248},{"label":"good","score":2.38626681},{"label":"good","score":1.5030283},{"label":"good","score":0.75972973},{"label":"good","score":1.04471074},{"label":"good","score":0.68296042},{"label":"good","score":1.79234782},{"label":"good","score":1.73571104},{"label":"good","score":2.82637982},{"label":"good","score":0.31927766},{"label":"good","score":1.12387592},{"label":"good","score":0.23344528},{"label":"good","score":-0.1613732},{"label":"good","score":0.7231112},{"label":"good","score":-0.49490548},{"label":"good","score":-0.09719845},{"label":"good","score":1.05101859},{"label":"good","score":0.82541311},{"label":"good","score":1.58177155},{"label":"good","score":1.87191468},{"label":"good","score":1.64470245},{"label":"good","score":0.30271062},{"label":"good","score":0.59311139},{"label":"good","score":0.16505099},{"label":"good","score":0.46593378},{"label":"good","score":1.04563217},{"label":"good","score":0.81619101},{"label":"good","score":1.04212487},{"label":"good","score":1.18456367},{"label":"good","score":1.50981452},{"label":"good","score":0.87512368},{"label":"good","score":1.54753478},{"label":"good","score":0.78589886}];
 
     const POSTURE_WINDOW_MS    = 60000; // 1 minute per window
-    const POSTURE_WINDOW_COUNT = 5;     // track 5 windows
-    const POSTURE_BAD_THRESH   = 3;     // warn if ≥ 3 out of 5 bad
+    const POSTURE_WINDOW_COUNT = 5;     // warn only after 5 consecutive bad minutes
 
     let _postureWindow      = [];
     let _postureWindowStart = null;
@@ -917,7 +1513,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
           if (_postureResults.length === POSTURE_WINDOW_COUNT) {
             const badCount = _postureResults.filter(r => r === "bad").length;
-            if (badCount >= POSTURE_BAD_THRESH) _showPostureWarning(badCount);
+            if (badCount === POSTURE_WINDOW_COUNT) _showPostureWarning(badCount);
           }
         }
         _postureWindow      = [];
@@ -932,13 +1528,18 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById("posture-popup-body").textContent   = line.body;
       document.getElementById("posture-popup-score").textContent  = badCount + " / " + POSTURE_WINDOW_COUNT + " windows bad";
       document.getElementById("posture-overlay").classList.add("show");
+      _mascotOverride = { ...line, mode: "posture", _source: "posture" };
       _setHaruMood("angry");
+      _renderMascotOverride();
       _postureResults = []; // reset after warning
       _updatePostureIndicator();
     }
 
     function _dismissPostureOverlay() {
       document.getElementById("posture-overlay").classList.remove("show");
+      if (_mascotOverride && _mascotOverride._source === "posture") {
+        _mascotOverride = null;
+      }
       if (!_mascotOverride) _setHaruMood("idle");
     }
 
@@ -1130,6 +1731,7 @@ def detect_anomalies(packet):
     gyro_mag = normalized["gyro_mag"]
     accel_mag = normalized["accel_mag"]
     light = normalized["light"]
+    light_status = normalized["ls"]
 
     if prox_value is not None:
         if prox_value <= 15:
@@ -1146,7 +1748,13 @@ def detect_anomalies(packet):
     if accel_mag is not None and (accel_mag <= 0.55 or accel_mag >= 1.45):
         anomalies.append(("warning", "acceleration", "acceleration shifted", "Accelerometer magnitude moved away from a steady 1 g posture."))
 
-    if light is not None:
+    if light_status in ("too_dark", "dim"):
+        anomalies.append(("warning", "light", "low light", "Ambient light level is low."))
+    elif light_status == "glare_risk":
+        anomalies.append(("info", "light", "bright light", "Ambient light level is high."))
+    elif light_status in ("good", "bright"):
+        pass
+    elif light is not None:
         if light <= 10:
             anomalies.append(("warning", "light", "low light", "Ambient light level is low."))
         elif light >= 95:
@@ -1186,9 +1794,26 @@ def store_packet(db_path, packet, captured_at=None):
     return reading_id, anomalies
 
 
-def parse_packet(data):
+def parse_packets(data):
     text = data.decode("utf-8").strip("\x00").strip()
-    return json.loads(text)
+    if not text:
+        return []
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    if isinstance(parsed, list):
+        return parsed
+    return [parsed]
+
+
+def parse_packet(data):
+    packets = parse_packets(data)
+    if len(packets) != 1:
+        raise ValueError(f"expected exactly one packet, got {len(packets)}")
+    return packets[0]
 
 
 # ---- BLE button state helpers ----
@@ -1226,7 +1851,8 @@ async def _run_ble_button(db_path):
 
             def _handler(_c, data: bytearray):
                 try:
-                    store_packet(db_path, parse_packet(data))
+                    for packet in parse_packets(data):
+                        store_packet(db_path, packet)
                 except Exception:
                     pass
 
@@ -1302,13 +1928,28 @@ class UnoQDashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+    def _cors(self):
+        # The Mac browser POSTs from eeg/webserial.html on a different origin
+        # (e.g. http://localhost:8000), so we open CORS for the EEG/blink
+        # ingest paths. Safe on LAN; not exposed to the public internet.
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+
     def send_json(self, payload, status=200):
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        self._cors()
         self.end_headers()
         self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        # CORS preflight for the JSON POST endpoints
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
 
     def do_GET(self):
         parsed = urlparse(self.path)
@@ -1325,6 +1966,7 @@ class UnoQDashboardHandler(BaseHTTPRequestHandler):
             "/assets/mascot.gif":     MASCOT_ASSET_PATH,
             "/assets/haru_idle.gif":  HARU_IDLE_PATH,
             "/assets/haru_angry.gif": HARU_ANGRY_PATH,
+            "/assets/haru_happy.gif": HARU_HAPPY_PATH,
         }
         if parsed.path in gif_routes:
             asset = gif_routes[parsed.path]
@@ -1385,6 +2027,134 @@ class UnoQDashboardHandler(BaseHTTPRequestHandler):
             self.send_json(ble_status_dict())
             return
 
+        # ---- EEG / blink endpoints (GET) ----
+        if parsed.path == "/api/blinks":
+            limit = min(int(parse_qs(parsed.query).get("limit", ["60"])[0]), 10000)
+            with sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute(
+                    "SELECT ts, bpm FROM blinks ORDER BY id DESC LIMIT ?", (limit,)
+                ).fetchall()
+            self.send_json([{"ts": r[0], "bpm": r[1]} for r in reversed(rows)])
+            return
+
+        if parsed.path == "/api/eeg-stream":
+            qs = parse_qs(parsed.query)
+            limit  = min(int(qs.get("limit",  ["20"])[0]), 1000)
+            since  = int(qs.get("since", ["0"])[0])
+            decode = qs.get("decode", ["0"])[0] == "1"
+            cols = ("id, ts, bucket_start_ms, bucket_end_ms, "
+                    "packet_count, byte_size, received_at"
+                    + (", packets_json" if decode else ""))
+            with sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute(
+                    f"SELECT {cols} FROM eeg_chunks WHERE id > ? "
+                    "ORDER BY id DESC LIMIT ?", (since, limit)
+                ).fetchall()
+            out = []
+            for r in rows:
+                rec = {"id": r[0], "ts": r[1],
+                       "bucket_start_ms": r[2], "bucket_end_ms": r[3],
+                       "packet_count": r[4], "byte_size": r[5], "received_at": r[6]}
+                if decode:
+                    try: rec["packets"] = json.loads(bytes(r[7]))
+                    except Exception: rec["packets"] = []
+                out.append(rec)
+            self.send_json(out)
+            return
+
+        if parsed.path == "/api/summary":
+            # Daily aggregate across blinks / eeg / sensors / anomalies.
+            # date= is interpreted as a UTC calendar day (close enough to local
+            # for Bangkok-area users; matches the UTC isoformat stored in
+            # captured_at). Default = today UTC.
+            qs = parse_qs(parsed.query)
+            today_str = datetime.now(timezone.utc).date().isoformat()
+            date_str = qs.get("date", [today_str])[0]
+            try:
+                d = datetime.fromisoformat(date_str).replace(tzinfo=timezone.utc)
+                start_ms = int(d.timestamp() * 1000)
+                end_ms   = int((d + timedelta(days=1)).timestamp() * 1000)
+            except Exception:
+                self.send_json({"error": "bad date (expect YYYY-MM-DD)"}, 400); return
+            LIKE = date_str + "%"
+            with sqlite3.connect(self.db_path) as conn:
+                bpms = [r[0] for r in conn.execute(
+                    "SELECT bpm FROM blinks WHERE ts >= ? AND ts < ?",
+                    (start_ms, end_ms)).fetchall()]
+                eeg_row = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(packet_count),0), "
+                    "COALESCE(SUM(byte_size),0) FROM eeg_chunks "
+                    "WHERE ts >= ? AND ts < ?", (start_ms, end_ms)).fetchone()
+                sensor_row = conn.execute(
+                    "SELECT COUNT(*), AVG(prox), MIN(prox), MAX(prox), "
+                    "SUM(CASE WHEN prox <= 30 THEN 1 ELSE 0 END), "
+                    "SUM(CASE WHEN prox <= 15 THEN 1 ELSE 0 END) "
+                    "FROM sensor_readings WHERE captured_at LIKE ?",
+                    (LIKE,)).fetchone()
+                anomalies_rows = conn.execute(
+                    "SELECT severity, metric, message, captured_at FROM anomalies "
+                    "WHERE captured_at LIKE ? ORDER BY id DESC", (LIKE,)).fetchall()
+            HEALTHY_LO, HEALTHY_HI = 8, 25
+            blinks_summary = {
+                "total_blinks":  int(sum(bpms)),
+                "windows_total": len(bpms),
+                "healthy_min":   sum(1 for b in bpms if HEALTHY_LO <= b <= HEALTHY_HI),
+                "low_min":       sum(1 for b in bpms if b < HEALTHY_LO),
+                "high_min":      sum(1 for b in bpms if b > HEALTHY_HI),
+                # kept for tooltips, but never the headline number
+                "avg": round(sum(bpms)/len(bpms), 1) if bpms else None,
+                "min": min(bpms) if bpms else None,
+                "max": max(bpms) if bpms else None,
+            }
+            sev_counter    = Counter(r[0] for r in anomalies_rows)
+            metric_counter = Counter(r[1] for r in anomalies_rows)
+            self.send_json({
+                "date": date_str,
+                "blinks": blinks_summary,
+                "eeg": {
+                    "chunks": eeg_row[0], "packets": eeg_row[1],
+                    "mb": round(eeg_row[2] / 1048576, 2),
+                    "seconds_captured": eeg_row[0] * 2,
+                },
+                "sensors": {
+                    "readings": sensor_row[0] or 0,
+                    "prox_avg": round(sensor_row[1], 1) if sensor_row[1] is not None else None,
+                    "prox_min": sensor_row[2], "prox_max": sensor_row[3],
+                    "close":    sensor_row[4] or 0,
+                    "critical": sensor_row[5] or 0,
+                },
+                "anomalies": {
+                    "total": len(anomalies_rows),
+                    "by_severity": dict(sev_counter),
+                    "by_metric":   dict(metric_counter.most_common(5)),
+                    "recent": [{"severity": r[0], "metric": r[1],
+                                "message": r[2], "captured_at": r[3]}
+                               for r in anomalies_rows[:8]],
+                },
+            })
+            return
+
+        if parsed.path == "/api/eeg-stream/stats":
+            with sqlite3.connect(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(packet_count),0), "
+                    "COALESCE(SUM(byte_size),0), MIN(ts), MAX(ts) FROM eeg_chunks"
+                ).fetchone()
+            with _blink_lock:
+                in_flight = _blink_state["blinks_in_window"]
+                window_start = _blink_state["window_start_ts"]
+            self.send_json({
+                "chunks": row[0], "packets": row[1], "bytes": row[2],
+                "first_ts": row[3], "last_ts": row[4],
+                "in_flight_blinks": in_flight,
+                "window_start_ts": window_start,
+                "threshold": BLINK_THRESHOLD,
+                "burst_n": BLINK_BURST_N,
+                "refractory_samples": BLINK_REFRAC_SAMPLES,
+                "window_ms": BLINK_WINDOW_MS,
+            })
+            return
+
         self.send_json({"error": "not found"}, status=404)
 
     def do_POST(self):
@@ -1397,6 +2167,61 @@ class UnoQDashboardHandler(BaseHTTPRequestHandler):
             ble_stop()
             self.send_json(ble_status_dict())
             return
+
+        # ---- EEG / blink endpoints (POST) ----
+        if parsed.path == "/api/blinks":
+            # legacy: client-derived bpm. Server-side derivation via /api/eeg-stream
+            # is preferred, but this still works for compatibility.
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                data = json.loads(self.rfile.read(n) or b"{}")
+                ts  = int(data["ts"])
+                bpm = int(data["blinks_per_minute"])
+            except Exception:
+                self.send_json({"error": "need {ts:int, blinks_per_minute:int}"}, status=400)
+                return
+            now_ms = int(time.time() * 1000)
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("INSERT INTO blinks (ts, bpm, received_at) VALUES (?,?,?)",
+                             (ts, bpm, now_ms))
+            self.send_json({"ok": True, "ts": ts, "bpm": bpm})
+            return
+
+        if parsed.path == "/api/eeg-stream":
+            try:
+                n = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(n)
+                data = json.loads(raw)
+                ts            = int(data["ts"])
+                bstart        = int(data["bucket_start_ms"])
+                bend          = int(data["bucket_end_ms"])
+                packets       = data.get("packets") or []
+                packet_count  = int(data.get("packet_count", len(packets)))
+            except Exception as e:
+                self.send_json({"error": f"bad payload: {e}"}, status=400)
+                return
+            packets_blob = json.dumps(packets, separators=(",", ":")).encode()
+            bpm_done, bpm_ts = _process_chunk_for_blinks(ts, packets)
+            now_ms = int(time.time() * 1000)
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute(
+                    "INSERT INTO eeg_chunks "
+                    "(ts, bucket_start_ms, bucket_end_ms, packet_count, "
+                    " byte_size, packets_json, received_at) "
+                    "VALUES (?,?,?,?,?,?,?)",
+                    (ts, bstart, bend, packet_count, len(packets_blob),
+                     sqlite3.Binary(packets_blob), now_ms))
+                if bpm_done is not None:
+                    conn.execute(
+                        "INSERT INTO blinks (ts, bpm, received_at) VALUES (?,?,?)",
+                        (bpm_ts, bpm_done, now_ms))
+            resp = {"ok": True, "packet_count": packet_count,
+                    "byte_size": len(packets_blob)}
+            if bpm_done is not None:
+                resp["blink_window_committed"] = {"ts": bpm_ts, "bpm": bpm_done}
+            self.send_json(resp)
+            return
+
         self.send_json({"error": "not found"}, status=404)
 
 
@@ -1446,12 +2271,13 @@ async def run_ble_session(db_path, connect_timeout):
 
     def notification_handler(_characteristic, data: bytearray):
         try:
-            packet = parse_packet(data)
+            packets = parse_packets(data)
         except Exception as exc:
             print(f"Bad packet: {data!r} error={exc}")
             return
-        _reading_id, anomalies = store_packet(db_path, packet)
-        print_feedback(packet, anomalies)
+        for packet in packets:
+            _reading_id, anomalies = store_packet(db_path, packet)
+            print_feedback(packet, anomalies)
 
     async with BleakClient(device, disconnected_callback=on_disconnect, timeout=connect_timeout) as client:
         print("Connected:", client.is_connected)
@@ -1487,26 +2313,21 @@ async def run_simulator(db_path):
     while True:
         sample_number += 1
         gyro_spike = random.random() < 0.14
-        light_level = max(0, min(120, random.gauss(72, 18)))
+        light_count = max(0, random.gauss(2920, 35))
+        lux_estimate = max(0, random.gauss(400, 12))
         packet = {
             "s": sample_number,
             "t": int(time.monotonic() * 1000),
-            "pr": max(0, min(255, random.gauss(85, 30))),
-            "ax": random.gauss(0.0, 0.08),
-            "ay": random.gauss(-0.95, 0.08),
-            "az": random.gauss(0.05, 0.08),
-            "gx": random.gauss(0, 18),
-            "gy": random.gauss(0, 18),
-            "gz": random.gauss(0, 18),
-            "mx": random.gauss(-24, 4),
-            "my": random.gauss(26, 5),
-            "mz": random.gauss(28, 4),
+            "ax": random.gauss(0.02, 0.03),
+            "ay": random.gauss(-0.30, 0.04),
+            "az": random.gauss(0.97, 0.03),
+            "gx": random.gauss(0.8, 1.2),
+            "gy": random.gauss(0.0, 0.8),
+            "gz": random.gauss(-0.5, 0.8),
             "pr": random.randint(245, 255),
-            "lc": light_level,
-            "r": max(0, min(255, light_level * 0.32 + random.gauss(0, 3))),
-            "g": max(0, min(255, light_level * 0.45 + random.gauss(0, 3))),
-            "b": max(0, min(255, light_level * 0.50 + random.gauss(0, 3))),
-            "ex": max(0, random.gauss(160, 40)),
+            "lc": light_count,
+            "ex": lux_estimate,
+            "ls": "good",
         }
         if gyro_spike:
             packet["gx"] = random.choice([-1, 1]) * random.uniform(90, 190)
@@ -1515,7 +2336,14 @@ async def run_simulator(db_path):
         if random.random() < 0.16:
             packet["pr"] = random.uniform(4, 28)
         if random.random() < 0.10:
-            packet["lc"] = random.choice([random.uniform(0, 9), random.uniform(96, 120)])
+            if random.random() < 0.5:
+                packet["lc"] = random.uniform(0, 80)
+                packet["ex"] = random.uniform(0, 10)
+                packet["ls"] = "too_dark"
+            else:
+                packet["lc"] = random.uniform(3800, 4095)
+                packet["ex"] = random.uniform(950, 1300)
+                packet["ls"] = "glare_risk"
         if random.random() < 0.08:
             packet["ax"] = random.uniform(-0.4, 0.4)
             packet["ay"] = random.uniform(-0.3, 0.3)

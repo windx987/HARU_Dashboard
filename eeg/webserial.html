@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sichiray EEG — Web Serial</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+  :root{--bg:#0e1116;--panel:#171c24;--line:#2a323d;--text:#e6edf3;--muted:#8b98a5;
+        --accent:#3fb950;--warn:#d29922;--bad:#f85149;--blue:#58a6ff;}
+  *{box-sizing:border-box;}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:var(--bg);color:var(--text);}
+  header{padding:18px 24px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:16px;flex-wrap:wrap;}
+  h1{font-size:18px;margin:0;font-weight:600;}
+  .grow{flex:1;}
+  button{font-size:14px;font-weight:600;padding:9px 18px;border-radius:8px;border:1px solid var(--line);
+         cursor:pointer;background:var(--accent);color:#06210d;transition:.15s;}
+  button.stop{background:var(--bad);color:#2a0907;}
+  button:disabled{opacity:.45;cursor:default;}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--bad);display:inline-block;}
+  .dot.on{background:var(--accent);box-shadow:0 0 8px var(--accent);}
+  main{padding:24px;display:grid;gap:18px;grid-template-columns:repeat(4,1fr);}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;}
+  .card.wide{grid-column:1 / -1;}
+  .label{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.06em;}
+  .metric{font-size:40px;font-weight:700;margin-top:4px;}
+  .metric small{font-size:14px;color:var(--muted);font-weight:500;}
+  .bar{height:8px;border-radius:4px;background:var(--line);margin-top:10px;overflow:hidden;}
+  .bar>div{height:100%;transition:.3s;}
+  .sig-good{color:var(--accent);}.sig-warn{color:var(--warn);}.sig-bad{color:var(--bad);}
+  canvas{width:100% !important;}
+  #rawChart{height:340px !important;}
+  #bandChart{height:280px !important;}
+  .bwrow{display:flex;align-items:center;gap:10px;height:64px;}
+  .bwrow .lab{width:78px;font-size:11px;color:var(--muted);text-transform:uppercase;
+              letter-spacing:.05em;line-height:1.25;}
+  .bwrow .lab b{color:var(--text);font-size:12px;letter-spacing:.04em;}
+  .bwrow .cv{flex:1;height:60px;position:relative;}
+  .bwrow canvas{height:60px !important;}
+  #status{color:var(--muted);font-size:13px;}
+  #warn{padding:10px 24px;background:#3a2a00;color:#f0c674;font-size:13px;display:none;}
+  .logbar{display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap;}
+  .logbar button{padding:5px 12px;font-size:12px;background:var(--blue);color:#04223f;}
+  .logbar label{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:5px;}
+  .logbar input[type=text],.logbar input[type=number]{
+    background:#0a0d12;border:1px solid var(--line);color:var(--text);
+    border-radius:6px;padding:4px 8px;font-size:12px;font-family:inherit;}
+  .logbar input[type=text]{width:280px;} .logbar input[type=number]{width:70px;}
+  #blinkSend,#rawSend{background:var(--accent);color:#06210d;}
+  #blinkSend.on,#rawSend.on{background:var(--bad);color:#2a0907;}
+  #log{height:220px;overflow-y:auto;background:#0a0d12;border:1px solid var(--line);border-radius:8px;
+       padding:10px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;
+       line-height:1.5;color:#9fb0c0;white-space:pre;}
+  #log .c{color:var(--accent);}
+</style>
+</head>
+<body>
+<header>
+  <h1>sichiray EEG · Web Serial</h1>
+  <span class="dot" id="dot"></span>
+  <span id="status">idle</span>
+  <span class="grow"></span>
+  <button id="toggle">▶ Connect &amp; Fetch</button>
+</header>
+<div id="warn">⚠ Web Serial needs Chrome or Edge. This browser doesn't support it.</div>
+
+<main>
+  <div class="card">
+    <div class="label">Signal quality</div>
+    <div class="metric" id="signal">—</div>
+    <div class="bar"><div id="signalBar" style="width:0;background:var(--bad)"></div></div>
+  </div>
+  <div class="card">
+    <div class="label">Attention</div>
+    <div class="metric" id="attention">—<small>/100</small></div>
+    <div class="bar"><div id="attBar" style="width:0;background:var(--accent)"></div></div>
+  </div>
+  <div class="card">
+    <div class="label">Meditation</div>
+    <div class="metric" id="meditation">—<small>/100</small></div>
+    <div class="bar"><div id="medBar" style="width:0;background:var(--blue)"></div></div>
+  </div>
+  <div class="card">
+    <div class="label">Packets / Blink</div>
+    <div class="metric" id="packets">0</div>
+    <div class="label" style="margin-top:6px">blink <span id="blink">0</span></div>
+  </div>
+  <div class="card wide">
+    <div class="label">Raw EEG waveform (512 Hz)</div>
+    <canvas id="rawChart" height="300"></canvas>
+  </div>
+
+  <div class="card wide">
+    <div class="label" style="margin-bottom:8px">Brain waves · band-filtered (4 s window)</div>
+    <div class="bwrow"><div class="lab"><b>Gamma</b><br>31–80 Hz</div><div class="cv"><canvas id="bwGamma"></canvas></div></div>
+    <div class="bwrow"><div class="lab"><b>Beta</b><br>13–30 Hz</div> <div class="cv"><canvas id="bwBeta"></canvas></div></div>
+    <div class="bwrow"><div class="lab"><b>Alpha</b><br>8–12 Hz</div> <div class="cv"><canvas id="bwAlpha"></canvas></div></div>
+    <div class="bwrow"><div class="lab"><b>Theta</b><br>4–7 Hz</div>  <div class="cv"><canvas id="bwTheta"></canvas></div></div>
+    <div class="bwrow"><div class="lab"><b>Delta</b><br>0.5–3 Hz</div><div class="cv"><canvas id="bwDelta"></canvas></div></div>
+    <div class="bwrow"><div class="lab"><b>Noise</b><br>raw − Σbands</div><div class="cv"><canvas id="bwNoise"></canvas></div></div>
+  </div>
+  <div class="card wide">
+    <div class="logbar">
+      <div class="label" style="margin:0">EEG power bands</div>
+      <label>source
+        <select id="bandSrc" style="background:#0a0d12;border:1px solid var(--line);color:var(--text);
+                                    border-radius:6px;padding:3px 6px;font-size:12px;font-family:inherit;">
+          <option value="auto" selected>auto (prefer 0x83)</option>
+          <option value="fft">FFT (computed)</option>
+          <option value="tg">module 0x83 only</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="rejectSat" checked> reject blink windows</label>
+      <span class="grow" style="flex:1"></span>
+      <span class="label" id="bandSrcStat" style="margin:0">—</span>
+    </div>
+    <canvas id="bandChart" height="70"></canvas>
+  </div>
+  <div class="card wide">
+    <div class="logbar">
+      <div class="label" style="margin:0">Blink detector → UNO&nbsp;Q</div>
+      <label>Δ threshold <input type="number" id="blinkThresh" value="500" min="50" max="10000" step="50"></label>
+      <label>burst N <input type="number" id="blinkBurst" value="3" min="1" max="50" step="1"></label>
+      <label>refractory ms <input type="number" id="blinkRefrac" value="300" min="50" max="2000" step="10"></label>
+      <label>endpoint <input type="text" id="blinkUrl" value="http://HowlingQ.local:8765/api/blinks"></label>
+      <button id="blinkSend" disabled>▶ Start sending</button>
+      <span class="grow" style="flex:1"></span>
+      <span class="label" id="blinkStat" style="margin:0">idle</span>
+    </div>
+  </div>
+
+  <div class="card wide">
+    <div class="logbar">
+      <div class="label" style="margin:0">Raw stream → UNO&nbsp;Q (2 s chunks)</div>
+      <label>endpoint <input type="text" id="rawUrl" value="http://HowlingQ.local:8765/api/eeg-stream"></label>
+      <button id="rawSend" disabled>▶ Start streaming</button>
+      <span class="grow" style="flex:1"></span>
+      <span class="label" id="rawStat" style="margin:0">idle</span>
+    </div>
+  </div>
+
+  <div class="card wide">
+    <div class="logbar">
+      <div class="label" style="margin:0">Raw payload log</div>
+      <span class="grow" style="flex:1"></span>
+      <label><input type="checkbox" id="logOn" checked> capture</label>
+      <label><input type="checkbox" id="logScroll" checked> autoscroll</label>
+      <span class="label" id="logCount" style="margin:0">0 packets</span>
+      <button id="logClear">Clear</button>
+      <button id="logDownload">⬇ Download CSV</button>
+    </div>
+    <div id="log"></div>
+  </div>
+</main>
+
+<script>
+const BANDS=["delta","theta","loAlpha","hiAlpha","loBeta","hiBeta","loGamma","midGamma"];
+const RAW_MAX=10000;
+let port=null, reader=null, running=false, packets=0, sampleIdx=0;
+let raw=[], lastBands=null;
+let st={poor:200,att:0,med:0,blink:0};
+
+// --- Band-pass filtered brain-wave channels ---
+// One RBJ biquad bandpass per band (Direct-Form-II-transposed), run sample-
+// by-sample on the raw input. Each band keeps its own 4 s ring buffer so we
+// can draw a time-domain waveform per band (gamma / beta / alpha / theta /
+// delta) plus a "noise" residual (raw - sum(bands)).
+const BW_FS=512, BW_N=2048;             // 4 s window @ 512 Hz
+const BW_DEFS=[
+  {key:"gamma", lo:31, hi:80, color:"#f78166", canvas:"bwGamma"},
+  {key:"beta",  lo:13, hi:30, color:"#d2a8ff", canvas:"bwBeta"},
+  {key:"alpha", lo:8,  hi:12, color:"#3fb950", canvas:"bwAlpha"},
+  {key:"theta", lo:4,  hi:7,  color:"#58a6ff", canvas:"bwTheta"},
+  {key:"delta", lo:0.5,hi:3,  color:"#79c0ff", canvas:"bwDelta"},
+];
+function makeBandpass(Fs, lo, hi){
+  // RBJ cookbook bandpass (constant-skirt). f0 = geometric mean.
+  const f0=Math.sqrt(lo*hi);
+  const Q =f0/Math.max(0.0001,(hi-lo));
+  const w =2*Math.PI*f0/Fs, sw=Math.sin(w), cw=Math.cos(w);
+  const alpha=sw/(2*Q);
+  const a0=1+alpha;
+  const b0=alpha/a0, b2=-alpha/a0;
+  const a1=-2*cw/a0, a2=(1-alpha)/a0;
+  let z1=0, z2=0;
+  return function(x){
+    const y = b0*x + z1;
+    z1 = -a1*y + z2;          // b1 is 0
+    z2 = b2*x - a2*y;
+    return y;
+  };
+}
+const bwState=BW_DEFS.map(d=>({
+  ...d, filt: makeBandpass(BW_FS,d.lo,d.hi),
+  buf: new Float32Array(BW_N), idx: 0, chart: null,
+}));
+const bwNoise={buf:new Float32Array(BW_N), idx:0, chart:null};
+
+function bwMakeChart(canvasId, color){
+  return new Chart(document.getElementById(canvasId),{
+    type:"line",
+    data:{labels:[], datasets:[{data:[], borderColor:color, borderWidth:1,
+                                pointRadius:0, tension:0}]},
+    options:{animation:false, responsive:true, maintainAspectRatio:false,
+      plugins:{legend:{display:false}, tooltip:{enabled:false}},
+      scales:{x:{display:false}, y:{display:false}},
+      elements:{line:{borderJoinStyle:"round"}}}
+  });
+}
+for(const s of bwState) s.chart = bwMakeChart(s.canvas, s.color);
+bwNoise.chart = bwMakeChart("bwNoise", "#8b98a5");
+
+function bwPushSample(v){
+  // run all five band filters, store outputs, derive noise residual
+  let sumBands=0;
+  for(const s of bwState){
+    const y=s.filt(v);
+    s.buf[s.idx]=y; s.idx=(s.idx+1)%BW_N;
+    sumBands+=y;
+  }
+  bwNoise.buf[bwNoise.idx]=v-sumBands; bwNoise.idx=(bwNoise.idx+1)%BW_N;
+}
+function bwRenderInto(chart, buf, idx){
+  // unroll ring into chronological order
+  const out=new Array(BW_N);
+  for(let i=0;i<BW_N;i++) out[i]=buf[(idx+i)%BW_N];
+  chart.data.labels=out;             // numeric indices are fine for hidden x
+  chart.data.datasets[0].data=out;
+  chart.update("none");
+}
+function bwRenderAll(){
+  for(const s of bwState) bwRenderInto(s.chart, s.buf, s.idx);
+  bwRenderInto(bwNoise.chart, bwNoise.buf, bwNoise.idx);
+}
+function bwReset(){
+  for(const s of bwState){ s.filt=makeBandpass(BW_FS,s.lo,s.hi);
+                           s.buf.fill(0); s.idx=0; }
+  bwNoise.buf.fill(0); bwNoise.idx=0;
+}
+
+// --- FFT-based EEG power bands ---
+// Tiny iterative radix-2 Cooley-Tukey FFT (in-place on parallel real/imag arrays).
+// N=1024 @ Fs=512 -> 0.5 Hz bin width, recomputed every HOP=256 samples (~0.5 s).
+const FS=512, N_FFT=1024, HOP=256;
+const ringR=new Float32Array(N_FFT);
+let ringIdx=0, sinceHop=0, fftReady=false;
+const hann=new Float32Array(N_FFT);
+for(let n=0;n<N_FFT;n++) hann[n]=0.5*(1-Math.cos(2*Math.PI*n/(N_FFT-1)));
+const BANDS_HZ={delta:[0.5,4],theta:[4,8],loAlpha:[8,10],hiAlpha:[10,13],
+                loBeta:[13,20],hiBeta:[20,30],loGamma:[30,50],midGamma:[50,80]};
+let fftBandsLast=null;        // most recent computed band powers
+let fftLastMs=0;              // when fftBandsLast was produced
+let tgBandsLastMs=0;          // when the module last sent 0x83
+const fftSawRail=new Uint8Array(N_FFT);   // per-sample saturation flag, ring-aligned
+
+function fftRadix2(re, im){
+  const N=re.length;
+  // bit-reverse
+  for(let i=1, j=0; i<N; i++){
+    let bit=N>>1;
+    for(; j & bit; bit>>=1) j^=bit;
+    j^=bit;
+    if(i<j){ const tr=re[i]; re[i]=re[j]; re[j]=tr;
+             const ti=im[i]; im[i]=im[j]; im[j]=ti; }
+  }
+  // butterflies
+  for(let size=2; size<=N; size<<=1){
+    const half=size>>1, ang0=-2*Math.PI/size;
+    for(let i=0;i<N;i+=size){
+      for(let k=0;k<half;k++){
+        const a=ang0*k, wr=Math.cos(a), wi=Math.sin(a);
+        const xr=re[i+k+half]*wr - im[i+k+half]*wi;
+        const xi=re[i+k+half]*wi + im[i+k+half]*wr;
+        re[i+k+half]=re[i+k]-xr; im[i+k+half]=im[i+k]-xi;
+        re[i+k]+=xr;             im[i+k]+=xi;
+      }
+    }
+  }
+}
+
+function computeFFTBands(){
+  // assemble chronological chunk from ring, subtract mean, apply Hann
+  const re=new Float32Array(N_FFT), im=new Float32Array(N_FFT);
+  let mean=0, saturated=false;
+  for(let i=0;i<N_FFT;i++){
+    const idx=(ringIdx+i)%N_FFT;
+    mean+=ringR[idx];
+    if(fftSawRail[idx]) saturated=true;
+  }
+  mean/=N_FFT;
+  if(saturated && document.getElementById("rejectSat").checked) return;
+  for(let i=0;i<N_FFT;i++){
+    const idx=(ringIdx+i)%N_FFT;
+    re[i]=(ringR[idx]-mean)*hann[i];
+  }
+  fftRadix2(re, im);
+  const bands={};
+  for(const name in BANDS_HZ){
+    const [lo,hi]=BANDS_HZ[name];
+    const kLo=Math.max(1, Math.ceil(lo*N_FFT/FS));
+    const kHi=Math.floor(hi*N_FFT/FS);
+    let p=0;
+    for(let k=kLo;k<=kHi;k++) p+=re[k]*re[k]+im[k]*im[k];
+    bands[name]=p;
+  }
+  fftBandsLast=bands;
+  fftLastMs=performance.now();
+}
+
+function fftPushSample(v){
+  // store sample + saturation flag in the ring, advance, maybe recompute
+  ringR[ringIdx]=v;
+  fftSawRail[ringIdx]= (v===2047||v===-2048) ? 1 : 0;
+  ringIdx=(ringIdx+1)%N_FFT;
+  if(!fftReady && ringIdx===0) fftReady=true;   // buffer filled once
+  sinceHop++;
+  if(fftReady && sinceHop>=HOP){
+    sinceHop=0;
+    computeFFTBands();
+  }
+}
+
+// --- sample-to-sample change detector ---
+// Spike = |v[n] - v[n-1]| >= THRESHOLD. We require BURST_N consecutive big
+// jumps before counting one blink, and a REFRAC wall-clock interval between
+// counted blinks. This is simpler than amplitude thresholding and naturally
+// drift-invariant -- a slow DC shift shows up as zero diff. Tune via UI.
+let blinkPrev = null;
+let blinkConsec=0;            // run length of consecutive above-threshold diffs
+let blinkArmed=true;          // true between bursts; flips false when a burst counts
+let blinkTotal=0;             // total blinks since "Connect"
+let blinkInWindow=0;          // blinks counted toward the current 60s window
+let blinkLastMs=-1e9;         // performance.now() of the last spike (refractory anchor)
+let blinkWindowStart=0;       // performance.now() when the current minute window began
+let blinkSending=false;       // gated by the Start/Stop button
+async function maybePostBlinks(){
+  if(!blinkSending) return;
+  const url=document.getElementById("blinkUrl").value.trim();
+  if(!url) return;
+  const bpm=blinkInWindow;
+  try{
+    await fetch(url,{method:"POST",mode:"cors",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({ts:Date.now(),blinks_per_minute:bpm})});
+  }catch(e){ /* swallow; status row will show the count regardless */ }
+}
+function tickBlinkWindow(now){
+  if(now - blinkWindowStart >= 60000){
+    maybePostBlinks();
+    blinkInWindow=0;
+    blinkWindowStart=now;
+  }
+}
+
+// --- raw EEG stream to UNO Q (2s batches) ---
+// Same record shape as the local payload log: {t_ms, codes, hex}. Flushed
+// every 2s by the existing 150ms render interval check. Failed POSTs put
+// the batch back at the front of the outbox so the next attempt retries;
+// the outbox is capped so a long outage can't OOM the tab.
+const RAW_FLUSH_MS = 2000;
+const RAW_OUTBOX_CAP = 12000;       // ~12s of packets at 1000/2s
+let rawSending=false, rawOutbox=[], rawLastFlushMs=0;
+let rawSent={chunks:0, packets:0, bytes:0, errors:0};
+
+function streamPacket(payload){
+  if(!rawSending) return;
+  const t=(performance.now()-logStart)|0;
+  rawOutbox.push({t_ms:t, codes:codesOf(payload), hex:toHex(payload)});
+  if(rawOutbox.length > RAW_OUTBOX_CAP){
+    // outage too long; drop the oldest half so we keep the most recent data
+    rawOutbox.splice(0, RAW_OUTBOX_CAP/2);
+    rawSent.errors++;
+  }
+}
+async function flushRawStream(now){
+  if(!rawSending) return;
+  if(now - rawLastFlushMs < RAW_FLUSH_MS) return;
+  rawLastFlushMs = now;
+  if(rawOutbox.length===0) return;
+  const url=document.getElementById("rawUrl").value.trim();
+  if(!url) return;
+  const batch=rawOutbox.splice(0, rawOutbox.length);
+  const bstart=Math.floor(batch[0].t_ms/2000)*2000;
+  const body=JSON.stringify({
+    ts: Date.now(),
+    bucket_start_ms: bstart,
+    bucket_end_ms:   bstart+2000,
+    packet_count:    batch.length,
+    packets:         batch,
+  });
+  try{
+    const r=await fetch(url,{method:"POST",mode:"cors",
+      headers:{"Content-Type":"application/json"}, body});
+    if(!r.ok) throw new Error("HTTP "+r.status);
+    rawSent.chunks++; rawSent.packets+=batch.length; rawSent.bytes+=body.length;
+  }catch(e){
+    rawOutbox.unshift(...batch);
+    rawSent.errors++;
+  }
+}
+
+// --- raw payload logging ---
+const CODE_NAMES={0x01:"BATTERY",0x02:"POOR_SIGNAL",0x03:"HEART_RATE",0x04:"ATTENTION",
+  0x05:"MEDITATION",0x06:"8BIT_RAW",0x07:"RAW_MARKER",0x16:"BLINK",
+  0x80:"RAW_WAVE",0x83:"ASIC_EEG_POWER"};
+const LOG_MAX=200000;      // full-session cap (rows kept for download)
+const LOG_VIEW=150;        // rows shown in the panel
+let logRows=[];            // CSV rows: "t_ms,codes,hexpayload"
+let logStart=0;
+function codesOf(p){       // decode which ThinkGear codes a payload contains
+  const out=[]; let i=0;
+  while(i<p.length){const c=p[i++]; out.push(CODE_NAMES[c]||("0x"+c.toString(16).padStart(2,"0")));
+    if(c>=0x80){const vl=p[i++]; i+=vl;} else i++;}
+  return out.join("|");
+}
+function toHex(p){let s="";for(const b of p)s+=b.toString(16).padStart(2,"0");return s;}
+function logPacket(payload){
+  const cb=document.getElementById("logOn");
+  if(cb && !cb.checked) return;
+  const t=(performance.now()-logStart)|0;
+  logRows.push(t+","+codesOf(payload)+","+toHex(payload));
+  if(logRows.length>LOG_MAX) logRows.shift();
+}
+
+if(!("serial" in navigator)) document.getElementById("warn").style.display="block";
+
+const rawChart=new Chart(document.getElementById("rawChart"),{
+  type:"line",data:{labels:[],datasets:[{data:[],borderColor:"#3fb950",borderWidth:1,pointRadius:0,tension:0}]},
+  options:{animation:false,responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
+    scales:{x:{display:false},y:{ticks:{color:"#8b98a5"},grid:{color:"#2a323d"}}}}});
+const bandChart=new Chart(document.getElementById("bandChart"),{
+  type:"bar",data:{labels:BANDS,datasets:[{data:[],backgroundColor:"#58a6ff"}]},
+  options:{animation:false,responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false}},
+    scales:{x:{ticks:{color:"#8b98a5"},grid:{display:false}},
+      y:{type:"logarithmic",ticks:{color:"#8b98a5"},grid:{color:"#2a323d"}}}}});
+
+function setStatus(t,on){document.getElementById("status").textContent=t;
+  document.getElementById("dot").classList.toggle("on",!!on);}
+
+function render(){
+  const ps=st.poor, q=Math.max(0,Math.round((1-ps/200)*100));
+  const el=document.getElementById("signal");
+  let cls="sig-bad",color="var(--bad)";
+  if(ps===0){cls="sig-good";color="var(--accent)";}
+  else if(ps<80){cls="sig-warn";color="var(--warn)";}
+  el.className="metric "+cls;
+  el.textContent= ps===0?"Good":(ps>=200?"No contact":q+"%");
+  document.getElementById("signalBar").style.width=q+"%";
+  document.getElementById("signalBar").style.background=color;
+  document.getElementById("attention").innerHTML=st.att+'<small>/100</small>';
+  document.getElementById("meditation").innerHTML=st.med+'<small>/100</small>';
+  document.getElementById("attBar").style.width=st.att+"%";
+  document.getElementById("medBar").style.width=st.med+"%";
+  document.getElementById("packets").textContent=packets;
+  document.getElementById("blink").textContent=st.blink;
+  rawChart.data.labels=raw.map(p=>p[0]);
+  rawChart.data.datasets[0].data=raw.map(p=>p[1]);
+  rawChart.update("none");
+  // resolve which band source to display
+  const src=document.getElementById("bandSrc").value;
+  const now=performance.now();
+  const tgFresh =lastBands     && (now-tgBandsLastMs)<3000;
+  const fftFresh=fftBandsLast  && (now-fftLastMs)   <2000;
+  let bands=null, label="—";
+  if(src==="fft"){ if(fftFresh){bands=fftBandsLast; label="FFT";} else label=fftReady?"FFT (no recent)":"FFT (warming)"; }
+  else if(src==="tg"){ if(tgFresh){bands=lastBands; label="module 0x83";} else label="0x83 (none recently)"; }
+  else { // auto
+    if(tgFresh){ bands=lastBands; label="auto · module 0x83"; }
+    else if(fftFresh){ bands=fftBandsLast; label="auto · FFT"; }
+    else label=fftReady?"auto · waiting":"auto · FFT warming";
+  }
+  document.getElementById("bandSrcStat").textContent=label;
+  if(bands){bandChart.data.datasets[0].data=BANDS.map(k=>bands[k]||0);bandChart.update("none");}
+}
+function renderLog(){
+  const el=document.getElementById("log");
+  const view=logRows.slice(-LOG_VIEW)
+    .map(r=>{const c1=r.indexOf(","), c2=r.indexOf(",",c1+1);
+             const t=r.slice(0,c1), codes=r.slice(c1+1,c2), hex=r.slice(c2+1);
+             return `<span class="c">${t.padStart(7)}ms</span>  ${codes.padEnd(22)} ${hex}`;}).join("\n");
+  el.innerHTML=view;
+  document.getElementById("logCount").textContent=logRows.length+" packets";
+  if(document.getElementById("logScroll").checked) el.scrollTop=el.scrollHeight;
+}
+setInterval(()=>{
+  if(!running) return;
+  render(); renderLog(); bwRenderAll();
+  const now=performance.now();
+  tickBlinkWindow(now);
+  flushRawStream(now);
+  document.getElementById("rawStat").textContent = rawSending
+    ? `${rawSent.chunks} chunks · ${rawSent.packets} pkts · ${(rawSent.bytes/1024)|0} KB · ${rawSent.errors} err · q=${rawOutbox.length}`
+    : (running ? "idle (press start)" : "idle");
+  document.getElementById("rawSend").disabled = !running;
+  // live readout: count this minute · total · sending?
+  const send=blinkSending?"sending":"idle";
+  document.getElementById("blinkStat").textContent =
+    `${blinkInWindow}/min (${((now-blinkWindowStart)/1000)|0}s) · total ${blinkTotal} · ${send}`;
+  document.getElementById("blinkSend").disabled = !running;
+},150);
+
+function parsePayload(p){
+  let i=0;
+  while(i<p.length){
+    const code=p[i++];
+    if(code>=0x80){
+      const vlen=p[i++]; const data=p.slice(i,i+vlen); i+=vlen;
+      if(code===0x80&&vlen===2){
+        let v=(data[0]<<8)|data[1]; if(v>=32768)v-=65536;
+        raw.push([sampleIdx++,v]); if(raw.length>RAW_MAX)raw.shift();
+        fftPushSample(v);
+        bwPushSample(v);
+        // simple change detector: |v[n] - v[n-1]| >= threshold. burst-N
+        // requires a sustained rise/fall, refractory prevents double-count.
+        const thresh=+document.getElementById("blinkThresh").value || 500;
+        const burstN=+document.getElementById("blinkBurst").value || 3;
+        const refrac=+document.getElementById("blinkRefrac").value || 300;
+        if(blinkPrev === null){ blinkPrev = v; }
+        else {
+          const diff = Math.abs(v - blinkPrev);
+          blinkPrev = v;
+          if(diff >= thresh){
+            blinkConsec++;
+            const now=performance.now();
+            if(blinkArmed && blinkConsec>=burstN && (now-blinkLastMs)>=refrac){
+              blinkTotal++; blinkInWindow++; blinkLastMs=now;
+              blinkArmed=false;
+            }
+          } else {
+            blinkConsec=0;
+            blinkArmed=true;
+          }
+        }
+      }else if(code===0x83&&vlen>=24){
+        const b={}; for(let j=0;j<8;j++){b[BANDS[j]]=(data[j*3]<<16)|(data[j*3+1]<<8)|data[j*3+2];}
+        lastBands=b; tgBandsLastMs=performance.now();
+      }
+    }else{
+      const v=p[i++];
+      if(code===0x02)st.poor=v; else if(code===0x04)st.att=v;
+      else if(code===0x05)st.med=v; else if(code===0x16)st.blink=v;
+    }
+  }
+}
+
+async function readLoop(){
+  let buf=new Uint8Array(0);
+  while(running){
+    let value, done;
+    try{ ({value,done}=await reader.read()); }catch(e){ setStatus("read error: "+e.message,false); break; }
+    if(done) break;
+    if(!value||!value.length) continue;
+    const merged=new Uint8Array(buf.length+value.length);
+    merged.set(buf); merged.set(value,buf.length); buf=merged;
+    let i=0;
+    while(i+3<buf.length){
+      if(buf[i]===0xAA&&buf[i+1]===0xAA){
+        const plen=buf[i+2];
+        if(plen>=0xAA){i++;continue;}
+        if(i+3+plen+1>buf.length) break;
+        const payload=buf.slice(i+3,i+3+plen);
+        const chk=buf[i+3+plen];
+        let sum=0; for(const b of payload)sum+=b;
+        if(((~sum)&0xFF)===chk){packets++; logPacket(payload); streamPacket(payload); parsePayload(payload);}
+        i=i+3+plen+1;
+      }else i++;
+    }
+    buf=buf.slice(i);
+  }
+}
+
+const btn=document.getElementById("toggle");
+btn.addEventListener("click", async()=>{
+  if(!running){
+    if(!("serial" in navigator)){setStatus("Web Serial unsupported — use Chrome/Edge",false);return;}
+    try{
+      setStatus("choose 'sichiray' in the picker…",false);
+      port=await navigator.serial.requestPort();
+      await port.open({baudRate:57600});
+      reader=port.readable.getReader();
+      running=true; packets=0; sampleIdx=0; raw=[]; lastBands=null;
+      logStart=performance.now();
+      blinkTotal=0; blinkInWindow=0; blinkLastMs=-1e9; blinkWindowStart=logStart;
+      blinkPrev=null; blinkConsec=0; blinkArmed=true;
+      ringIdx=0; sinceHop=0; fftReady=false; fftBandsLast=null; fftLastMs=0;
+      tgBandsLastMs=0; ringR.fill(0); fftSawRail.fill(0);
+      bwReset();
+      rawSending=false; rawOutbox.length=0; rawLastFlushMs=0;
+      rawSent={chunks:0, packets:0, bytes:0, errors:0};
+      const rb=document.getElementById("rawSend");
+      rb.textContent="▶ Start streaming"; rb.classList.remove("on");
+      blinkSending=false;
+      const sb=document.getElementById("blinkSend");
+      sb.textContent="▶ Start sending"; sb.classList.remove("on");
+      btn.textContent="■ Stop"; btn.classList.add("stop");
+      setStatus("streaming @ 57600",true);
+      readLoop();
+    }catch(e){ setStatus("connect cancelled/failed: "+e.message,false); }
+  }else{
+    running=false;
+    try{ await reader.cancel(); reader.releaseLock(); }catch(e){}
+    try{ await port.close(); }catch(e){}
+    btn.textContent="▶ Connect & Fetch"; btn.classList.remove("stop");
+    setStatus("stopped",false);
+    blinkSending=false;
+    const sb=document.getElementById("blinkSend");
+    sb.textContent="▶ Start sending"; sb.classList.remove("on"); sb.disabled=true;
+    rawSending=false;
+    const rb=document.getElementById("rawSend");
+    rb.textContent="▶ Start streaming"; rb.classList.remove("on"); rb.disabled=true;
+    renderLog();
+  }
+});
+
+document.getElementById("rawSend").addEventListener("click",()=>{
+  const btn=document.getElementById("rawSend");
+  if(!rawSending){
+    rawSending=true;
+    rawLastFlushMs=performance.now();   // first flush 2s from now
+    btn.textContent="■ Stop streaming"; btn.classList.add("on");
+  } else {
+    rawSending=false;
+    btn.textContent="▶ Start streaming"; btn.classList.remove("on");
+  }
+});
+
+document.getElementById("blinkSend").addEventListener("click",()=>{
+  const btn=document.getElementById("blinkSend");
+  if(!blinkSending){
+    // start: reset the per-minute window so the first POST covers a clean 60s
+    blinkSending=true;
+    blinkInWindow=0;
+    blinkWindowStart=performance.now();
+    btn.textContent="■ Stop sending"; btn.classList.add("on");
+  } else {
+    blinkSending=false;
+    btn.textContent="▶ Start sending"; btn.classList.remove("on");
+  }
+});
+
+document.getElementById("logClear").addEventListener("click",()=>{
+  logRows=[]; renderLog();
+});
+document.getElementById("logDownload").addEventListener("click",()=>{
+  const header="t_ms,codes,payload_hex\n";
+  const blob=new Blob([header+logRows.join("\n")],{type:"text/csv"});
+  const url=URL.createObjectURL(blob);
+  const a=document.createElement("a");
+  a.href=url;
+  a.download="eeg_payload_"+new Date().toISOString().replace(/[:.]/g,"-")+".csv";
+  a.click();
+  URL.revokeObjectURL(url);
+});
+</script>
+</body>
+</html>
