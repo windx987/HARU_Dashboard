@@ -701,10 +701,16 @@ DASHBOARD_HTML = r"""<!doctype html>
     const _CLOSE_REACT_MS  = 20000;
     let _proxCloseStart = null;
     let _proxReacted    = false;
+    let _lightGlareActive = false;
     const _tooCloseLines = [
       { title: "Hey! You're too close!", body: "Step back from the screen. Your eyes need at least arm's length distance." },
       { title: "Back up a little!", body: "You've been too close for a while. Give your eyes some breathing room." },
       { title: "Screen distance warning!", body: "Move back — staying this close strains your eyes over time." },
+    ];
+    const _glareLines = [
+      { title: "Glare risk detected.", body: "The light sensor is seeing harsh brightness. Reduce glare or change the screen angle." },
+      { title: "Too much glare.", body: "Bright light can strain your eyes. Move the light source or dim the display." },
+      { title: "Lighting check.", body: "This looks like glare risk. Soften the light before continuing." },
     ];
 
     function updateLuxBadge(ls) {
@@ -716,8 +722,20 @@ DASHBOARD_HTML = r"""<!doctype html>
       icon.textContent  = cfg.icon;
       label.textContent = cfg.label;
       icon.style.filter = ls === "glare_risk" ? "drop-shadow(0 0 4px #a83232)" : "";
-      if (ls === "glare_risk" && !_mascotOverride) _setHaruMood("angry");
-      else if (ls !== "glare_risk" && !_mascotOverride) _setHaruMood("idle");
+      if (ls === "glare_risk") {
+        if (!_lightGlareActive && (!_mascotOverride || _mascotOverride._source === "glare")) {
+          _lightGlareActive = true;
+          _haruGlareRisk();
+        }
+      } else {
+        _lightGlareActive = false;
+        if (_mascotOverride && _mascotOverride._source === "glare") {
+          _mascotOverride = null;
+          _setHaruMood("idle");
+        } else if (!_mascotOverride) {
+          _setHaruMood("idle");
+        }
+      }
     }
 
     function updateProxBadge(pr) {
@@ -760,6 +778,13 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById("prox-overlay").classList.add("show");
     }
 
+    function _haruGlareRisk() {
+      const line = _glareLines[Math.floor(Math.random() * _glareLines.length)];
+      _mascotOverride = { ...line, mode: "glare", _source: "glare" };
+      _setHaruMood("angry");
+      _renderMascotOverride();
+    }
+
     function _dismissProxOverlay() {
       document.getElementById("prox-overlay").classList.remove("show");
     }
@@ -779,12 +804,11 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     function _haruBreak() {
       const line = _breakLines[Math.floor(Math.random() * _breakLines.length)];
-      _mascotOverride = { ...line, mode: "break" };
+      _mascotOverride = { ...line, mode: "break", _source: "timer" };
       // show popup
       document.getElementById("popup-title").textContent = line.title;
       document.getElementById("popup-body").textContent = line.body;
       document.getElementById("break-overlay").classList.add("show");
-      // update mascot panel + speech
       _setHaruMood("angry");
       document.getElementById("mascot-panel").classList.add("mascot-panel--break");
       document.getElementById("mascotSpeech").classList.add("speech--break");
@@ -793,16 +817,20 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     function _haruWork() {
       const line = _workLines[Math.floor(Math.random() * _workLines.length)];
-      _mascotOverride = { ...line, mode: "work" };
+      _mascotOverride = { ...line, mode: "work", _source: "timer" };
       _setHaruMood("idle");
       _dismissOverlay();
       document.getElementById("mascot-panel").classList.remove("mascot-panel--break");
       document.getElementById("mascotSpeech").classList.remove("speech--break");
       _renderMascotOverride();
-      setTimeout(() => { _mascotOverride = null; }, 12000);
+      setTimeout(() => {
+        if (_mascotOverride && _mascotOverride._source === "timer") {
+          _mascotOverride = null;
+        }
+      }, 12000);
     }
 
-    // ---- EEG blink reward (compliments for healthy blinking) ----
+    // ---- EEG blink feedback ----
     // Healthy band 8-25 bpm. Rest-baseline literature puts spontaneous
     // blink rate at ~15-20/min, but screen-focused users typically drop
     // to 8-12/min during deep focus (Bentivoglio et al. 1997). <8 sustained
@@ -810,7 +838,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     // cognitive overload, or arousal.
     const _BLINK_HEALTHY_LO = 8;
     const _BLINK_HEALTHY_HI = 25;
-    const _REWARD_MS        = 10000;  // how long Haru stays happy
+    const _BLINK_FEEDBACK_MS = 10000; // how long Haru keeps blink feedback
     const _complimentLines = [
       { title: "Nice blinking!",        body: "Tear film is staying fresh. Eyes are well-lubricated." },
       { title: "Steady rhythm.",        body: "Healthy pace for the kind of work you're doing." },
@@ -818,27 +846,39 @@ DASHBOARD_HTML = r"""<!doctype html>
       { title: "Great pace.",           body: "Not staring, not over-blinking. Right in the pocket." },
       { title: "Sustainable focus.",    body: "This is the rate that keeps eyes happy through a long session." },
     ];
+    const _blinkLowLines = [
+      { title: "Blink rate is low.", body: "You may be staring. Blink slowly a few times to refresh your eyes." },
+      { title: "Eyes need moisture.", body: "Your blink pace dropped below the healthy range. Take a short eye reset." },
+    ];
+    const _blinkHighLines = [
+      { title: "Blinking too fast.", body: "Your blink pace is high. This can happen with fatigue or irritation." },
+      { title: "Blink rhythm changed.", body: "Your blink rate is outside the comfortable range for screen work." },
+    ];
 
-    function _haruReward(bpm) {
-      // suppressed by break/proximity/anomaly overrides -- those are higher priority
-      if (_mascotOverride && _mascotOverride.mode !== "reward") return;
-      const line = _complimentLines[Math.floor(Math.random() * _complimentLines.length)];
-      _mascotOverride = { title: line.title,
-                          body:  line.body + ` (${bpm}/min)`,
-                          mode:  "reward" };
-      _setHaruMood("happy");
-      document.getElementById("mascot-panel").classList.add("mascot-panel--happy");
-      document.getElementById("mascotSpeech").classList.add("speech--happy");
+    function _haruBlinkFeedback(bpm, isHealthy) {
+      if (_mascotOverride && _mascotOverride.mode !== "blink") return;
+      const lines = isHealthy ? _complimentLines
+                  : bpm < _BLINK_HEALTHY_LO ? _blinkLowLines
+                  : _blinkHighLines;
+      const line = lines[Math.floor(Math.random() * lines.length)];
+      _mascotOverride = {
+        title: line.title,
+        body: line.body + ` (${bpm}/min)`,
+        mode: "blink",
+        _source: "blink",
+      };
+      _setHaruMood(isHealthy ? "happy" : "angry");
+      document.getElementById("mascot-panel").classList.toggle("mascot-panel--happy", isHealthy);
+      document.getElementById("mascotSpeech").classList.toggle("speech--happy", isHealthy);
       _renderMascotOverride();
       setTimeout(() => {
-        // only clear if WE still own the override (a break could have replaced us)
-        if (_mascotOverride && _mascotOverride.mode === "reward") {
+        if (_mascotOverride && _mascotOverride.mode === "blink") {
           _mascotOverride = null;
           _setHaruMood("idle");
           document.getElementById("mascot-panel").classList.remove("mascot-panel--happy");
           document.getElementById("mascotSpeech").classList.remove("speech--happy");
         }
-      }, _REWARD_MS);
+      }, _BLINK_FEEDBACK_MS);
     }
 
     // remember the newest blink-window ts we've seen so a fresh window can fire ONCE
@@ -857,7 +897,9 @@ DASHBOARD_HTML = r"""<!doctype html>
       const { title, body, mode } = _mascotOverride;
       const label = mode === "break"  ? "Break time!"
                   : mode === "prox"   ? "Too close!"
-                  : mode === "reward" ? "Eye reward!"
+                  : mode === "glare"  ? "Glare risk!"
+                  : mode === "blink"  ? "Blink feedback"
+                  : mode === "posture" ? "Posture warning"
                   : "Focus mode";
       document.getElementById("mascotSpeech").innerHTML =
         '<span class="speech-label">' + label + "</span>" +
@@ -894,14 +936,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
     function renderMascot(latest, anomalies) {
       if (_mascotOverride) { _renderMascotOverride(); return; }
-      const event = anomalies[0];
-      const line = mascotLine(event, latest);
-      const severity = event ? event.severity : "idle";
-      _setHaruMood(severity === "critical" ? "angry" : "idle");
-      document.getElementById("mascotSpeech").innerHTML =
-        '<span class="speech-label">' + (severity === "idle" ? "Board companion" : event.metric + " / " + severity) + "</span>" +
-        "<strong>" + line.title + "</strong>" +
-        "<p>" + line.body + "</p>";
+      _setHaruMood("idle");
     }
 
     // ---- EEG placeholders ----
@@ -1262,11 +1297,10 @@ DASHBOARD_HTML = r"""<!doctype html>
                           ? "#1d6b4f"       // green: healthy
                           : last.bpm < _BLINK_HEALTHY_LO ? "#22577a"  // blue: low (strain)
                                                         : "#ad6200"; // amber: high (fatigue)
-        // reward: brand-new window AND in the healthy band -> Haru happy + compliment
+        // Brand-new blink window -> Haru speaks once for good or bad blink rates.
         if (last.ts > _lastSeenBlinkTs) {
-          if (last.bpm >= _BLINK_HEALTHY_LO && last.bpm <= _BLINK_HEALTHY_HI) {
-            _haruReward(last.bpm);
-          }
+          const healthy = last.bpm >= _BLINK_HEALTHY_LO && last.bpm <= _BLINK_HEALTHY_HI;
+          _haruBlinkFeedback(last.bpm, healthy);
           _lastSeenBlinkTs = last.ts;
         }
       } else {
@@ -1414,8 +1448,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     const KNN_TRAINING      = [{"label":"good","score":-0.40871917},{"label":"good","score":-1.02897912},{"label":"good","score":0.51410716},{"label":"good","score":-0.59018523},{"label":"good","score":0.64546205},{"label":"good","score":0.54689648},{"label":"good","score":0.75644353},{"label":"good","score":0.81402046},{"label":"good","score":0.3940511},{"label":"good","score":0.57986996},{"label":"good","score":-0.07275831},{"label":"good","score":2.93714717},{"label":"good","score":1.31117591},{"label":"good","score":0.20482117},{"label":"good","score":0.85162164},{"label":"good","score":1.06329049},{"label":"good","score":-0.08992023},{"label":"good","score":0.21161314},{"label":"bad","score":-1.28419205},{"label":"bad","score":-0.65543245},{"label":"bad","score":-0.50208678},{"label":"bad","score":-0.31729667},{"label":"bad","score":0.07447916},{"label":"bad","score":0.04213719},{"label":"bad","score":0.92232913},{"label":"bad","score":0.05484811},{"label":"bad","score":-0.14847595},{"label":"bad","score":-1.26785255},{"label":"bad","score":-0.47566548},{"label":"bad","score":-0.70455243},{"label":"bad","score":-2.22143615},{"label":"bad","score":-1.39432454},{"label":"bad","score":-0.1219239},{"label":"bad","score":-0.43242394},{"label":"bad","score":-0.96426462},{"label":"bad","score":-0.09227485},{"label":"bad","score":-1.51986825},{"label":"bad","score":-2.51413427},{"label":"bad","score":-3.79683272},{"label":"bad","score":1.39755733},{"label":"bad","score":-1.52457797},{"label":"bad","score":-2.43427531},{"label":"bad","score":-1.98654466},{"label":"bad","score":-2.08980184},{"label":"bad","score":-2.84717977},{"label":"bad","score":0.67673866},{"label":"bad","score":0.06576603},{"label":"bad","score":0.02549819},{"label":"bad","score":-0.98622853},{"label":"bad","score":-0.77508776},{"label":"bad","score":-2.41624209},{"label":"bad","score":-1.52407454},{"label":"bad","score":-2.202385},{"label":"bad","score":-2.81846778},{"label":"bad","score":-2.19434011},{"label":"bad","score":-0.73732723},{"label":"bad","score":0.38315392},{"label":"bad","score":-0.62086205},{"label":"bad","score":-1.35321825},{"label":"bad","score":-2.51438649},{"label":"bad","score":-0.56739082},{"label":"bad","score":1.87773284},{"label":"bad","score":-4.47886295},{"label":"bad","score":-0.69086457},{"label":"bad","score":0.05425489},{"label":"bad","score":-0.55498998},{"label":"bad","score":-0.97957581},{"label":"bad","score":1.21445665},{"label":"bad","score":-0.92517227},{"label":"bad","score":-0.62016899},{"label":"bad","score":-0.50436383},{"label":"bad","score":-0.65798838},{"label":"bad","score":0.88770149},{"label":"bad","score":0.05416389},{"label":"bad","score":-2.41648075},{"label":"bad","score":-0.47156314},{"label":"bad","score":-2.13466046},{"label":"bad","score":0.55441641},{"label":"bad","score":-1.90296335},{"label":"bad","score":-0.81336651},{"label":"bad","score":-0.1373714},{"label":"bad","score":-0.58282767},{"label":"bad","score":-0.20361508},{"label":"bad","score":-0.14288833},{"label":"bad","score":-0.53451406},{"label":"bad","score":0.07261417},{"label":"bad","score":-1.53059352},{"label":"good","score":1.06281367},{"label":"good","score":1.63091901},{"label":"good","score":1.17340167},{"label":"good","score":0.75358981},{"label":"good","score":1.14779299},{"label":"good","score":1.15267171},{"label":"good","score":1.14452364},{"label":"good","score":1.36258929},{"label":"good","score":0.13542914},{"label":"good","score":1.53648541},{"label":"good","score":1.01034847},{"label":"good","score":1.52696718},{"label":"good","score":-0.21461151},{"label":"good","score":0.1332688},{"label":"good","score":0.16529903},{"label":"good","score":1.24182657},{"label":"good","score":1.82641411},{"label":"good","score":0.76885278},{"label":"good","score":2.04599248},{"label":"good","score":2.38626681},{"label":"good","score":1.5030283},{"label":"good","score":0.75972973},{"label":"good","score":1.04471074},{"label":"good","score":0.68296042},{"label":"good","score":1.79234782},{"label":"good","score":1.73571104},{"label":"good","score":2.82637982},{"label":"good","score":0.31927766},{"label":"good","score":1.12387592},{"label":"good","score":0.23344528},{"label":"good","score":-0.1613732},{"label":"good","score":0.7231112},{"label":"good","score":-0.49490548},{"label":"good","score":-0.09719845},{"label":"good","score":1.05101859},{"label":"good","score":0.82541311},{"label":"good","score":1.58177155},{"label":"good","score":1.87191468},{"label":"good","score":1.64470245},{"label":"good","score":0.30271062},{"label":"good","score":0.59311139},{"label":"good","score":0.16505099},{"label":"good","score":0.46593378},{"label":"good","score":1.04563217},{"label":"good","score":0.81619101},{"label":"good","score":1.04212487},{"label":"good","score":1.18456367},{"label":"good","score":1.50981452},{"label":"good","score":0.87512368},{"label":"good","score":1.54753478},{"label":"good","score":0.78589886}];
 
     const POSTURE_WINDOW_MS    = 60000; // 1 minute per window
-    const POSTURE_WINDOW_COUNT = 5;     // track 5 windows
-    const POSTURE_BAD_THRESH   = 3;     // warn if ≥ 3 out of 5 bad
+    const POSTURE_WINDOW_COUNT = 5;     // warn only after 5 consecutive bad minutes
 
     let _postureWindow      = [];
     let _postureWindowStart = null;
@@ -1480,7 +1513,7 @@ DASHBOARD_HTML = r"""<!doctype html>
 
           if (_postureResults.length === POSTURE_WINDOW_COUNT) {
             const badCount = _postureResults.filter(r => r === "bad").length;
-            if (badCount >= POSTURE_BAD_THRESH) _showPostureWarning(badCount);
+            if (badCount === POSTURE_WINDOW_COUNT) _showPostureWarning(badCount);
           }
         }
         _postureWindow      = [];
@@ -1495,13 +1528,18 @@ DASHBOARD_HTML = r"""<!doctype html>
       document.getElementById("posture-popup-body").textContent   = line.body;
       document.getElementById("posture-popup-score").textContent  = badCount + " / " + POSTURE_WINDOW_COUNT + " windows bad";
       document.getElementById("posture-overlay").classList.add("show");
+      _mascotOverride = { ...line, mode: "posture", _source: "posture" };
       _setHaruMood("angry");
+      _renderMascotOverride();
       _postureResults = []; // reset after warning
       _updatePostureIndicator();
     }
 
     function _dismissPostureOverlay() {
       document.getElementById("posture-overlay").classList.remove("show");
+      if (_mascotOverride && _mascotOverride._source === "posture") {
+        _mascotOverride = null;
+      }
       if (!_mascotOverride) _setHaruMood("idle");
     }
 
@@ -1693,6 +1731,7 @@ def detect_anomalies(packet):
     gyro_mag = normalized["gyro_mag"]
     accel_mag = normalized["accel_mag"]
     light = normalized["light"]
+    light_status = normalized["ls"]
 
     if prox_value is not None:
         if prox_value <= 15:
@@ -1709,7 +1748,13 @@ def detect_anomalies(packet):
     if accel_mag is not None and (accel_mag <= 0.55 or accel_mag >= 1.45):
         anomalies.append(("warning", "acceleration", "acceleration shifted", "Accelerometer magnitude moved away from a steady 1 g posture."))
 
-    if light is not None:
+    if light_status in ("too_dark", "dim"):
+        anomalies.append(("warning", "light", "low light", "Ambient light level is low."))
+    elif light_status == "glare_risk":
+        anomalies.append(("info", "light", "bright light", "Ambient light level is high."))
+    elif light_status in ("good", "bright"):
+        pass
+    elif light is not None:
         if light <= 10:
             anomalies.append(("warning", "light", "low light", "Ambient light level is low."))
         elif light >= 95:
@@ -1749,9 +1794,26 @@ def store_packet(db_path, packet, captured_at=None):
     return reading_id, anomalies
 
 
-def parse_packet(data):
+def parse_packets(data):
     text = data.decode("utf-8").strip("\x00").strip()
-    return json.loads(text)
+    if not text:
+        return []
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    if isinstance(parsed, list):
+        return parsed
+    return [parsed]
+
+
+def parse_packet(data):
+    packets = parse_packets(data)
+    if len(packets) != 1:
+        raise ValueError(f"expected exactly one packet, got {len(packets)}")
+    return packets[0]
 
 
 # ---- BLE button state helpers ----
@@ -1789,7 +1851,8 @@ async def _run_ble_button(db_path):
 
             def _handler(_c, data: bytearray):
                 try:
-                    store_packet(db_path, parse_packet(data))
+                    for packet in parse_packets(data):
+                        store_packet(db_path, packet)
                 except Exception:
                     pass
 
@@ -2208,12 +2271,13 @@ async def run_ble_session(db_path, connect_timeout):
 
     def notification_handler(_characteristic, data: bytearray):
         try:
-            packet = parse_packet(data)
+            packets = parse_packets(data)
         except Exception as exc:
             print(f"Bad packet: {data!r} error={exc}")
             return
-        _reading_id, anomalies = store_packet(db_path, packet)
-        print_feedback(packet, anomalies)
+        for packet in packets:
+            _reading_id, anomalies = store_packet(db_path, packet)
+            print_feedback(packet, anomalies)
 
     async with BleakClient(device, disconnected_callback=on_disconnect, timeout=connect_timeout) as client:
         print("Connected:", client.is_connected)
@@ -2249,26 +2313,21 @@ async def run_simulator(db_path):
     while True:
         sample_number += 1
         gyro_spike = random.random() < 0.14
-        light_level = max(0, min(120, random.gauss(72, 18)))
+        light_count = max(0, random.gauss(2920, 35))
+        lux_estimate = max(0, random.gauss(400, 12))
         packet = {
             "s": sample_number,
             "t": int(time.monotonic() * 1000),
-            "pr": max(0, min(255, random.gauss(85, 30))),
-            "ax": random.gauss(0.0, 0.08),
-            "ay": random.gauss(-0.95, 0.08),
-            "az": random.gauss(0.05, 0.08),
-            "gx": random.gauss(0, 18),
-            "gy": random.gauss(0, 18),
-            "gz": random.gauss(0, 18),
-            "mx": random.gauss(-24, 4),
-            "my": random.gauss(26, 5),
-            "mz": random.gauss(28, 4),
+            "ax": random.gauss(0.02, 0.03),
+            "ay": random.gauss(-0.30, 0.04),
+            "az": random.gauss(0.97, 0.03),
+            "gx": random.gauss(0.8, 1.2),
+            "gy": random.gauss(0.0, 0.8),
+            "gz": random.gauss(-0.5, 0.8),
             "pr": random.randint(245, 255),
-            "lc": light_level,
-            "r": max(0, min(255, light_level * 0.32 + random.gauss(0, 3))),
-            "g": max(0, min(255, light_level * 0.45 + random.gauss(0, 3))),
-            "b": max(0, min(255, light_level * 0.50 + random.gauss(0, 3))),
-            "ex": max(0, random.gauss(160, 40)),
+            "lc": light_count,
+            "ex": lux_estimate,
+            "ls": "good",
         }
         if gyro_spike:
             packet["gx"] = random.choice([-1, 1]) * random.uniform(90, 190)
@@ -2277,7 +2336,14 @@ async def run_simulator(db_path):
         if random.random() < 0.16:
             packet["pr"] = random.uniform(4, 28)
         if random.random() < 0.10:
-            packet["lc"] = random.choice([random.uniform(0, 9), random.uniform(96, 120)])
+            if random.random() < 0.5:
+                packet["lc"] = random.uniform(0, 80)
+                packet["ex"] = random.uniform(0, 10)
+                packet["ls"] = "too_dark"
+            else:
+                packet["lc"] = random.uniform(3800, 4095)
+                packet["ex"] = random.uniform(950, 1300)
+                packet["ls"] = "glare_risk"
         if random.random() < 0.08:
             packet["ax"] = random.uniform(-0.4, 0.4)
             packet["ay"] = random.uniform(-0.3, 0.3)
